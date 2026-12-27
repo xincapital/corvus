@@ -35,6 +35,49 @@ def _resolve_channel_id(youtube, channel_url: str) -> Optional[str]:
     return None
 
 
+def get_video_metadata(video_id: str) -> Optional[Dict[str, Any]]:
+    """Fetch metadata for a single video by ID.
+
+    Returns a candidate dict shaped like enqueue_jobs._ensure_video_in_db
+    expects, or None when the video does not exist / is not accessible.
+    """
+    youtube = _youtube_client()
+    resp = youtube.videos().list(
+        part='snippet,contentDetails,statistics',
+        id=video_id,
+    ).execute()
+    items = resp.get('items', [])
+    if not items:
+        return None
+
+    v = items[0]
+    snippet = v.get('snippet', {})
+    channel_id = snippet.get('channelId', '')
+
+    channel_thumbnail_url = None
+    if channel_id:
+        try:
+            ch_resp = youtube.channels().list(part='snippet', id=channel_id).execute()
+            ch_items = ch_resp.get('items', [])
+            if ch_items:
+                thumbs = ch_items[0].get('snippet', {}).get('thumbnails', {})
+                channel_thumbnail_url = (thumbs.get('high') or thumbs.get('default') or {}).get('url')
+        except Exception as e:
+            print(f"Channel thumbnail lookup failed for {channel_id}: {e}")
+
+    return {
+        'id': video_id,
+        'title': snippet.get('title', ''),
+        'description': snippet.get('description', ''),
+        'channelId': channel_id,
+        'channelTitle': snippet.get('channelTitle', ''),
+        'publishedAt': snippet.get('publishedAt', ''),
+        'duration': v.get('contentDetails', {}).get('duration', 'PT0S'),
+        'viewCount': v.get('statistics', {}).get('viewCount', '0'),
+        'thumbnailUrl': channel_thumbnail_url,
+    }
+
+
 def get_videos_from_channel(
     channel_url: str,
     last_fetched: Optional[str],
