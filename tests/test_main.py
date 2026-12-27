@@ -207,6 +207,36 @@ class TestProcessChannel:
             result = process_channel(conn, "ch1", None)
         assert result == 0
 
+    def test_per_channel_limit_and_skipped_videos_do_not_consume_budget(self):
+        """Already-ingested skips do not count toward per_channel_limit or returned budget."""
+        conn, cursor = self._make_channel_conn()
+        videos = [_make_video(f"v{i}") for i in range(6)]
+        # v0, v1 already exist; v2, v3, v4, v5 are new; per_channel_limit=2 should process v2, v3 only
+        cursor.fetchone.side_effect = [(1,), (1,), None, None, None, None]
+
+        with patch("main.get_videos_from_channel", return_value=videos), \
+             patch("main.download_captions", side_effect=Exception("fail")), \
+             patch("tempfile.TemporaryDirectory") as mock_tmp:
+            mock_tmp.return_value.__enter__ = MagicMock(return_value="/tmp/x")
+            mock_tmp.return_value.__exit__ = MagicMock(return_value=False)
+            result = process_channel(conn, "ch1", None, limit=10, per_channel_limit=2)
+
+        assert result == 2
+
+    def test_get_active_channels_orders_subscribed_and_oldest_first(self):
+        from main import get_active_channels
+        conn = MagicMock()
+        cursor = MagicMock()
+        conn.cursor.return_value.__enter__ = MagicMock(return_value=cursor)
+        conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+        cursor.fetchall.return_value = []
+
+        get_active_channels(conn)
+        sql = cursor.execute.call_args.args[0]
+        assert "ORDER BY" in sql
+        assert "last_fetched ASC NULLS FIRST" in sql
+        assert "THEN 0 ELSE 1 END" in sql
+
 
 # ---------------------------------------------------------------------------
 # retry_null_transcripts: budget / limit
