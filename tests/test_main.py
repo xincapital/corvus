@@ -70,12 +70,15 @@ def _make_conn(existing_transcript=None, null_candidates=None):
 class TestProcessVideoIdempotency:
 
     def test_skips_video_already_in_db(self, tmp_path):
-        """If transcript_compressed IS NOT NULL already, download is not called."""
+        """If video already exists in DB (even with NULL transcript), download is not called."""
         conn, cursor = _make_conn(existing_transcript="existing content")
 
         with patch("main.download_captions") as mock_dl:
             process_video(conn, "channel1", _make_video(), str(tmp_path))
 
+        select_sql = cursor.execute.call_args_list[0].args[0]
+        assert "SELECT 1 FROM videos WHERE video_id" in select_sql
+        assert "transcript_compressed IS NOT NULL" not in select_sql
         mock_dl.assert_not_called()
         conn.commit.assert_not_called()
 
@@ -284,3 +287,35 @@ class TestRetryNullTranscripts:
             retry_null_transcripts(conn, limit=None)
 
         mock_dl.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Reconnecting DB connection wrapper
+# ---------------------------------------------------------------------------
+
+class TestReconnectingConnection:
+
+    def test_reconnects_on_operational_error_during_execute(self):
+        import psycopg2
+        from main import _ReconnectingConn
+
+        stale_conn = MagicMock()
+        stale_cursor = MagicMock()
+        stale_cursor.execute.side_effect = psycopg2.OperationalError("SSL SYSCALL error: EOF detected")
+        stale_conn.cursor.return_value.__enter__ = MagicMock(return_value=stale_cursor)
+        stale_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+
+        fresh_conn = MagicMock()
+        fresh_cursor = MagicMock()
+        fresh_cursor.fetchone.return_value = (1,)
+        fresh_conn.cursor.return_value.__enter__ = MagicMock(return_value=fresh_cursor)
+        fresh_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+
+        wrapper = _ReconnectingConn(connect_fn=MagicMock(side_effect=[stale_conn, fresh_conn]))
+        with wrapper.cursor() as cur:
+            cur.execute("SELECT 1 FROM videos WHERE video_id = %s", ("v1",))
+            row = cur.fetchone()
+
+        assert row == (1,)
+        stale_conn.close.assert_called_once()
+        fresh_cursor.execute.assert_called_once_with("SELECT 1 FROM videos WHERE video_id = %s", ("v1",))

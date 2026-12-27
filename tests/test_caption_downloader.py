@@ -1,12 +1,12 @@
 """
-INGEST-05: Members-only video skip tests.
+Tests for caption_downloader.py.
 
-Verifies that caption_downloader.py correctly:
-1. Detects members-only error messages (pure function)
-2. Raises MembersOnlyError (not a generic Exception) when Supadata signals
-   members-only content, so the calling pipeline can skip the video cleanly.
-
-Uses unittest.mock.patch — no pytest-mock required.
+Covers:
+1. Members-only detection and propagation (INGEST-05)
+2. Direct Supadata REST API client handling unknown fields ('source', 'upgradeUrl')
+3. Supadata multi-key failover on HTTP 402/429 and limit-exceeded errors
+4. Supadata async job polling with extra fields
+5. NoteGPT dialog/overlay dismissal helper
 """
 
 import sys
@@ -65,38 +65,28 @@ class TestIsMembersOnlyError:
         assert is_members_only_error(exc) is True
 
 
-def _make_supadata_error(message: str):
-    """Create a SupadataError-like exception with the given message."""
-    try:
-        from supadata import SupadataError
-        return SupadataError(message)
-    except (ImportError, Exception):
-        err = Exception(message)
-        return err
+def _mock_httpx_response(status_code: int, json_body: dict):
+    resp = MagicMock()
+    resp.status_code = status_code
+    resp.json.return_value = json_body
+    resp.text = str(json_body)
+    return resp
 
 
 class TestDownloadCaptionsWithSupadataMembersOnly:
-    """
-    Verifies the Supadata download path raises MembersOnlyError (not a generic
-    Exception) when SupadataError carries a members-only message.
-
-    Uses unittest.mock.patch — no network calls.
-    """
+    """Verifies the Supadata REST path raises MembersOnlyError when appropriate."""
 
     def test_raises_members_only_error_on_supadata_members_only(self, tmp_path):
-        """
-        When Supadata raises SupadataError with 'members-only' text,
-        download_captions_with_supadata must raise MembersOnlyError.
-        """
-        mock_client = MagicMock()
-        mock_client.transcript.side_effect = _make_supadata_error(
-            "Transcript unavailable: members-only content"
-        )
+        resp = _mock_httpx_response(403, {
+            "error": "video-unavailable",
+            "message": "Transcript unavailable: members-only content",
+            "details": "Join this channel",
+            "upgradeUrl": "https://supadata.ai/pricing",
+        })
 
         with (
             patch("caption_downloader.config.SUPADATA_KEYS", ["fake-key"]),
-            patch("caption_downloader.Supadata", return_value=mock_client),
-            patch("caption_downloader.SUPADATA_AVAILABLE", True),
+            patch("caption_downloader.httpx.get", return_value=resp),
         ):
             from caption_downloader import download_captions_with_supadata
             with pytest.raises(MembersOnlyError):
@@ -106,17 +96,16 @@ class TestDownloadCaptionsWithSupadataMembersOnly:
                 )
 
     def test_does_not_raise_members_only_error_for_generic_supadata_failure(self, tmp_path):
-        """
-        When Supadata raises SupadataError with a non-members-only message,
-        download_captions_with_supadata must NOT raise MembersOnlyError.
-        """
-        mock_client = MagicMock()
-        mock_client.transcript.side_effect = _make_supadata_error("Rate limit exceeded")
+        resp = _mock_httpx_response(429, {
+            "error": "limit-exceeded",
+            "message": "Limit Exceeded",
+            "details": "Plan usage limit reached",
+            "upgradeUrl": "https://supadata.ai/pricing",
+        })
 
         with (
             patch("caption_downloader.config.SUPADATA_KEYS", ["fake-key"]),
-            patch("caption_downloader.Supadata", return_value=mock_client),
-            patch("caption_downloader.SUPADATA_AVAILABLE", True),
+            patch("caption_downloader.httpx.get", return_value=resp),
         ):
             from caption_downloader import download_captions_with_supadata
             with pytest.raises(Exception) as exc_info:
@@ -125,23 +114,24 @@ class TestDownloadCaptionsWithSupadataMembersOnly:
                     tmp_path,
                 )
             assert not isinstance(exc_info.value, MembersOnlyError)
+            assert "limit-exceeded" in str(exc_info.value)
 
 
 class TestDownloadCaptionsPropagatesMembersOnly:
-    """
-    Verifies the top-level download_captions() propagates MembersOnlyError
-    without swallowing it (pipeline must be able to catch and skip the video).
-    """
+    """Verifies download_captions() propagates MembersOnlyError without swallowing it."""
 
     def test_propagates_members_only_from_supadata(self, tmp_path):
-        mock_client = MagicMock()
-        mock_client.transcript.side_effect = MembersOnlyError("members-only")
+        resp = _mock_httpx_response(403, {
+            "error": "transcript-unavailable",
+            "message": "members-only video",
+            "details": "membership required",
+            "upgradeUrl": "https://supadata.ai/pricing",
+        })
 
         with (
             patch("caption_downloader.PLAYWRIGHT_AVAILABLE", False),
-            patch("caption_downloader.SUPADATA_AVAILABLE", True),
             patch("caption_downloader.config.SUPADATA_KEYS", ["fake-key"]),
-            patch("caption_downloader.Supadata", return_value=mock_client),
+            patch("caption_downloader.httpx.get", return_value=resp),
         ):
             from caption_downloader import download_captions
             with pytest.raises(MembersOnlyError):
@@ -166,58 +156,165 @@ class TestDownloadCaptionsPropagatesMembersOnly:
                 )
 
 
-class TestDownloadCaptionsWithSupadataFailover:
-    def test_fails_over_to_next_key_on_limit_exceeded(self, tmp_path):
+class TestDownloadCaptionsWithSupadataSchemaAndFailover:
+    def test_ignores_unknown_source_field_on_success(self, tmp_path):
         from caption_downloader import download_captions_with_supadata
-        from supadata import Transcript
 
-        fake_chunks = [MagicMock(text="hi", offset=0, duration=1000, lang="en")]
-        mock_success_transcript = MagicMock(spec=Transcript, content=fake_chunks)
-
-        mock_client_1 = MagicMock()
-        err_429 = _make_supadata_error("Limit Exceeded | error: limit-exceeded")
-        err_429.error = "limit-exceeded"
-        mock_client_1.transcript.side_effect = err_429
-
-        mock_client_2 = MagicMock()
-        mock_client_2.transcript.return_value = mock_success_transcript
-
-        clients = {"key1": mock_client_1, "key2": mock_client_2}
-
-        def mock_supadata_factory(api_key):
-            return clients[api_key]
+        resp = _mock_httpx_response(200, {
+            "lang": "en",
+            "availableLangs": ["en"],
+            "source": "native",  # extra field that broke supadata==1.6.0
+            "content": [{"text": "hello world", "offset": 0, "duration": 1500, "lang": "en"}],
+        })
 
         with (
-            patch("caption_downloader.config.SUPADATA_KEYS", ["key1", "key2"]),
-            patch("caption_downloader.Supadata", side_effect=mock_supadata_factory),
-            patch("caption_downloader.SUPADATA_AVAILABLE", True),
-            patch("caption_downloader.random.shuffle", lambda lst: lst.sort()),  # ensure deterministic key1 then key2
+            patch("caption_downloader.config.SUPADATA_KEYS", ["key1"]),
+            patch("caption_downloader.httpx.get", return_value=resp),
         ):
             result = download_captions_with_supadata(
                 "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                 tmp_path,
             )
             assert result["video_id"] == "dQw4w9WgXcQ"
-            assert mock_client_1.transcript.called
-            assert mock_client_2.transcript.called
+            assert Path(result["caption_file"]).exists()
+            assert "hello world" in Path(result["caption_file"]).read_text(encoding="utf-8")
+
+    def test_handles_async_job_with_extra_source_field(self, tmp_path):
+        from caption_downloader import download_captions_with_supadata
+
+        start_resp = _mock_httpx_response(202, {"jobId": "job-12345678"})
+        poll_resp = _mock_httpx_response(200, {
+            "status": "completed",
+            "lang": "en",
+            "availableLangs": ["en"],
+            "source": "generated",
+            "content": [{"text": "async line", "offset": 1000, "duration": 2000}],
+        })
+
+        with (
+            patch("caption_downloader.config.SUPADATA_KEYS", ["key1"]),
+            patch("caption_downloader.httpx.get", side_effect=[start_resp, poll_resp]),
+            patch("caption_downloader.time.sleep", lambda _: None),
+        ):
+            result = download_captions_with_supadata(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                tmp_path,
+            )
+            assert "async line" in Path(result["caption_file"]).read_text(encoding="utf-8")
+
+    def test_fails_over_to_next_key_on_limit_exceeded_with_upgrade_url(self, tmp_path):
+        from caption_downloader import download_captions_with_supadata
+
+        err_resp = _mock_httpx_response(429, {
+            "error": "limit-exceeded",
+            "message": "Limit Exceeded",
+            "details": "You reached your plan usage limit.",
+            "upgradeUrl": "https://supadata.ai/dashboard/billing",  # broke supadata==1.6.0
+        })
+        ok_resp = _mock_httpx_response(200, {
+            "lang": "en",
+            "source": "native",
+            "content": [{"text": "hi from key2", "offset": 0, "duration": 1000, "lang": "en"}],
+        })
+
+        seen_keys = []
+
+        def fake_get(url, headers=None, params=None, timeout=None):
+            seen_keys.append(headers["x-api-key"])
+            return err_resp if headers["x-api-key"] == "key1" else ok_resp
+
+        with (
+            patch("caption_downloader.config.SUPADATA_KEYS", ["key1", "key2"]),
+            patch("caption_downloader.httpx.get", side_effect=fake_get),
+            patch("caption_downloader.random.shuffle", lambda lst: lst.sort()),
+        ):
+            result = download_captions_with_supadata(
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                tmp_path,
+            )
+            assert result["video_id"] == "dQw4w9WgXcQ"
+            assert seen_keys == ["key1", "key2"]
 
     def test_raises_when_all_keys_exceeded(self, tmp_path):
         from caption_downloader import download_captions_with_supadata
 
-        mock_client = MagicMock()
-        err_429 = _make_supadata_error("Limit Exceeded | error: limit-exceeded")
-        err_429.error = "limit-exceeded"
-        mock_client.transcript.side_effect = err_429
+        err_resp = _mock_httpx_response(429, {
+            "error": "limit-exceeded",
+            "message": "Limit Exceeded",
+            "details": "Monthly quota reached",
+            "upgradeUrl": "https://supadata.ai/dashboard/billing",
+        })
 
         with (
             patch("caption_downloader.config.SUPADATA_KEYS", ["key1", "key2"]),
-            patch("caption_downloader.Supadata", return_value=mock_client),
-            patch("caption_downloader.SUPADATA_AVAILABLE", True),
+            patch("caption_downloader.httpx.get", return_value=err_resp) as mock_get,
         ):
             with pytest.raises(Exception) as exc_info:
                 download_captions_with_supadata(
                     "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
                     tmp_path,
                 )
-            assert "limit-exceeded" in str(exc_info.value) or "Limit Exceeded" in str(exc_info.value)
+            assert mock_get.call_count == 2
+            assert "limit-exceeded" in str(exc_info.value)
+
+    def test_treats_206_partial_content_as_error(self, tmp_path):
+        from caption_downloader import download_captions_with_supadata
+
+        resp = _mock_httpx_response(206, {
+            "error": "transcript-unavailable",
+            "message": "No transcript",
+            "details": "Video has no captions",
+            "upgradeUrl": "https://supadata.ai/pricing",
+        })
+
+        with (
+            patch("caption_downloader.config.SUPADATA_KEYS", ["key1"]),
+            patch("caption_downloader.httpx.get", return_value=resp),
+        ):
+            with pytest.raises(Exception) as exc_info:
+                download_captions_with_supadata(
+                    "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    tmp_path,
+                )
+            assert "transcript-unavailable" in str(exc_info.value)
+
+
+class TestNoteGptDialogDismissal:
+    def test_dismisses_open_dialog_via_close_button(self):
+        from caption_downloader import _dismiss_notegpt_dialogs
+
+        page = MagicMock()
+        close_btn = MagicMock()
+        close_btn.is_visible.return_value = True
+        page.query_selector_all.return_value = [close_btn]
+        # After clicking Close, no open dialog/overlay remains
+        page.evaluate.return_value = 0
+
+        _dismiss_notegpt_dialogs(page)
+
+        close_btn.click.assert_called_once()
+        page.keyboard.press.assert_not_called()
+
+    def test_falls_back_to_escape_when_close_button_not_found(self):
+        from caption_downloader import _dismiss_notegpt_dialogs
+
+        page = MagicMock()
+        page.query_selector_all.return_value = []
+        # First check sees 2 open elements; after Escape sees 0
+        page.evaluate.side_effect = [2, 0]
+
+        _dismiss_notegpt_dialogs(page)
+
+        page.keyboard.press.assert_called_once_with("Escape")
+
+    def test_no_action_when_no_dialog_open(self):
+        from caption_downloader import _dismiss_notegpt_dialogs
+
+        page = MagicMock()
+        page.query_selector_all.return_value = []
+        page.evaluate.return_value = 0
+
+        _dismiss_notegpt_dialogs(page)
+
+        page.keyboard.press.assert_not_called()
 
