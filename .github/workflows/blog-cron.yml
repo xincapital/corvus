@@ -1,0 +1,98 @@
+name: Blog Cron Tasks
+
+on:
+  schedule:
+    # blog-trending daily at 03:00 UTC
+    - cron: '0 3 * * *'
+    # blog-catalog daily at 04:00 UTC
+    - cron: '0 4 * * *'
+    # blog-weekly every Monday at 05:00 UTC
+    - cron: '0 5 * * 1'
+  workflow_dispatch:
+    inputs:
+      task:
+        description: 'Task to run'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - blog-trending
+          - blog-catalog
+          - blog-weekly
+
+jobs:
+  run-blog-task:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Cache Playwright Chromium
+        uses: actions/cache@v4
+        id: playwright-cache
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('requirements.txt') }}
+
+      - name: Install Playwright Chromium
+        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        run: python -m playwright install chromium --with-deps
+
+      - name: Install Playwright system dependencies
+        if: steps.playwright-cache.outputs.cache-hit == 'true'
+        run: python -m playwright install-deps chromium
+
+      - name: Determine tasks to run
+        id: select-task
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "task=${{ inputs.task }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "0 3 * * *" ]; then
+            echo "task=blog-trending" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "0 4 * * *" ]; then
+            echo "task=blog-catalog" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "0 5 * * 1" ]; then
+            echo "task=blog-weekly" >> "$GITHUB_OUTPUT"
+          else
+            echo "task=blog-trending" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open private database tunnel
+        uses: ./.github/actions/railway-db-tunnel
+        with:
+          api-token: ${{ secrets.RAILWAY_API_TOKEN }}
+          ssh-private-key: ${{ secrets.RAILWAY_SSH_PRIVATE_KEY }}
+
+      - name: Enqueue blog tasks into ai_tasks
+        env:
+          YOUTUBE_DATA_API_KEYS: ${{ secrets.YOUTUBE_DATA_API_KEYS }}
+          SUPADATA_KEYS: ${{ secrets.SUPADATA_KEYS }}
+        run: |
+          TASK="${{ steps.select-task.outputs.task }}"
+          echo "Running task: $TASK (enqueues ai_tasks, no local LLM)"
+          if [ "$TASK" = "all" ]; then
+            python enqueue_jobs.py blog-trending
+            python enqueue_jobs.py blog-catalog
+            python enqueue_jobs.py blog-weekly
+          else
+            python enqueue_jobs.py "$TASK"
+          fi
+
+      - name: Close private database tunnel
+        if: always()
+        uses: ./.github/actions/railway-db-tunnel
+        with:
+          operation: stop
