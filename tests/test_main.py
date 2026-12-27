@@ -274,6 +274,12 @@ class TestRetryNullTranscripts:
         ]
         assert len(update_calls) == 2
 
+    def test_retries_newest_videos_first(self):
+        conn, cursor = _make_conn(null_candidates=[])
+        retry_null_transcripts(conn, limit=5)
+        sql = cursor.execute.call_args.args[0]
+        assert "ORDER BY published_at DESC NULLS LAST" in sql
+
     def test_no_limit_retries_all_candidates(self):
         """limit=None → all candidates retried."""
         candidates = [f"v{i}" for i in range(4)]

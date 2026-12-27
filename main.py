@@ -16,6 +16,8 @@ _MAX_VIDEOS_PER_RUN = int(os.environ.get("MAX_VIDEOS_PER_RUN", "150"))
 # (e.g. TEDx Talks) cannot starve other blog or subscribed channels.
 # Override via MAX_VIDEOS_PER_CHANNEL env var (0 = unlimited).
 _MAX_VIDEOS_PER_CHANNEL = int(os.environ.get("MAX_VIDEOS_PER_CHANNEL", "5"))
+# Guarantee NULL-transcript retries always get slots even if new-video intake fills budget.
+_MIN_RETRY_PER_RUN = int(os.environ.get("MIN_RETRY_PER_RUN", "20"))
 
 
 def _connect_db():
@@ -107,7 +109,7 @@ def main():
             if budget is not None:
                 budget -= processed
 
-        retry_limit = budget if (budget is not None and budget > 0) else (0 if budget == 0 else None)
+        retry_limit = max(budget, _MIN_RETRY_PER_RUN) if budget is not None else None
         retry_null_transcripts(conn, limit=retry_limit)
 
     finally:
@@ -235,6 +237,7 @@ def retry_null_transcripts(conn, limit=None) -> None:
             SELECT video_id
             FROM videos
             WHERE transcript_compressed IS NULL AND transcript_fetch_attempts < %s
+            ORDER BY published_at DESC NULLS LAST
         """, (_MAX_TRANSCRIPT_RETRIES,))
         rows = cur.fetchall()
 
