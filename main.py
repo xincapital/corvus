@@ -12,6 +12,10 @@ _MAX_TRANSCRIPT_RETRIES = 5
 # Total videos processed per run (new + retries combined). Prevents timeout on
 # large backlogs. Override via MAX_VIDEOS_PER_RUN env var (0 = unlimited).
 _MAX_VIDEOS_PER_RUN = int(os.environ.get("MAX_VIDEOS_PER_RUN", "150"))
+# Cap newly processed videos per channel per run so high-volume channels
+# (e.g. TEDx Talks) cannot starve other blog or subscribed channels.
+# Override via MAX_VIDEOS_PER_CHANNEL env var (0 = unlimited).
+_MAX_VIDEOS_PER_CHANNEL = int(os.environ.get("MAX_VIDEOS_PER_CHANNEL", "5"))
 
 
 def _connect_db():
@@ -93,7 +97,13 @@ def main():
                 print(f"Video budget exhausted ({_MAX_VIDEOS_PER_RUN}), stopping new-video ingestion")
                 break
             print(f"Processing channel: {channel_id}")
-            processed = process_channel(conn, channel_id, last_fetched, limit=budget)
+            processed = process_channel(
+                conn,
+                channel_id,
+                last_fetched,
+                limit=budget,
+                per_channel_limit=_MAX_VIDEOS_PER_CHANNEL or None,
+            )
             if budget is not None:
                 budget -= processed
 
@@ -107,7 +117,7 @@ def main():
 def get_active_channels(conn):
     with conn.cursor() as cur:
         cur.execute("""
-            SELECT DISTINCT c.channel_id, c.last_fetched
+            SELECT c.channel_id, c.last_fetched
             FROM channels c
             WHERE c.is_blog_source = TRUE
                OR EXISTS (
@@ -116,12 +126,20 @@ def get_active_channels(conn):
                      AND cs.is_active = TRUE
                      AND cs.is_paused_by_downgrade = FALSE
                )
+            ORDER BY
+              CASE WHEN EXISTS (
+                  SELECT 1 FROM channel_subscriptions cs
+                  WHERE cs.channel_id = c.channel_id
+                    AND cs.is_active = TRUE
+                    AND cs.is_paused_by_downgrade = FALSE
+              ) THEN 0 ELSE 1 END,
+              c.last_fetched ASC NULLS FIRST
         """)
         return cur.fetchall()
 
 
-def process_channel(conn, channel_id, last_fetched, limit=None) -> int:
-    """Process new videos for a channel. Returns count of videos processed."""
+def process_channel(conn, channel_id, last_fetched, limit=None, per_channel_limit=None) -> int:
+    """Process new videos for a channel. Returns count of newly processed videos."""
     channel_url = f"https://www.youtube.com/channel/{channel_id}"
     last_fetched_str = last_fetched.isoformat() if last_fetched else None
 
@@ -131,14 +149,19 @@ def process_channel(conn, channel_id, last_fetched, limit=None) -> int:
         print(f"  No new videos for {channel_id}")
         return 0
 
-    if limit is not None:
-        videos = videos[:limit]
+    cap = limit
+    if per_channel_limit is not None:
+        cap = per_channel_limit if cap is None else min(cap, per_channel_limit)
 
-    print(f"  Found {len(videos)} new videos")
+    print(f"  Found {len(videos)} candidate videos (cap={cap})")
 
+    processed = 0
     with tempfile.TemporaryDirectory() as tmp_dir:
         for video in videos:
-            process_video(conn, channel_id, video, tmp_dir)
+            if cap is not None and processed >= cap:
+                break
+            if process_video(conn, channel_id, video, tmp_dir):
+                processed += 1
 
     with conn.cursor() as cur:
         cur.execute(
@@ -146,11 +169,11 @@ def process_channel(conn, channel_id, last_fetched, limit=None) -> int:
             (channel_id,)
         )
     conn.commit()
-    print(f"  Updated last_fetched for {channel_id}")
-    return len(videos)
+    print(f"  Updated last_fetched for {channel_id} (processed={processed})")
+    return processed
 
 
-def process_video(conn, channel_id, video, tmp_dir):
+def process_video(conn, channel_id, video, tmp_dir) -> bool:
     video_id = video['video_id']
 
     # Skip transcript download if the video is already in DB (either with a
@@ -164,7 +187,7 @@ def process_video(conn, channel_id, video, tmp_dir):
         )
         if cur.fetchone():
             print(f"  Skipping (already ingested): {video['title'][:60]}")
-            return
+            return False
 
     print(f"  Processing video: {video['title'][:60]}")
 
@@ -174,7 +197,7 @@ def process_video(conn, channel_id, video, tmp_dir):
             transcript_text = fh.read()
     except MembersOnlyError:
         print(f"    Skipped (members-only): {video_id}")
-        return
+        return False
     except Exception as e:
         print(f"    Caption download failed, storing NULL transcript: {e}", file=sys.stderr)
         transcript_text = None
@@ -196,6 +219,7 @@ def process_video(conn, channel_id, video, tmp_dir):
             video.get('view_count'),
         ))
     conn.commit()
+    return True
 
 
 def retry_null_transcripts(conn, limit=None) -> None:
