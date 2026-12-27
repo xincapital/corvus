@@ -1,0 +1,40 @@
+name: Digest Synthesis (weekly)
+
+on:
+  schedule:
+    - cron: '0 8 * * 0'   # Weekly: Sunday 08:00 UTC
+  workflow_dispatch:
+
+jobs:
+  enqueue-weekly:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Open private database tunnel
+        uses: ./.github/actions/railway-db-tunnel
+        with:
+          api-token: ${{ secrets.RAILWAY_API_TOKEN }}
+          ssh-private-key: ${{ secrets.RAILWAY_SSH_PRIVATE_KEY }}
+
+      - name: Enqueue weekly digest tasks into ai_tasks
+        run: python enqueue_jobs.py weekly
+
+      - name: Close private database tunnel
+        if: always()
+        uses: ./.github/actions/railway-db-tunnel
+        with:
+          operation: stop
