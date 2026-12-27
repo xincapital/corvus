@@ -251,7 +251,7 @@ def run_blog_trending(conn) -> int:
             "target_language": "*",
             "target_slug": slug,
             "blog_group_key": slug,
-            "translate_title": False,
+            "translate_title": True,
             "payload": {
                 "source_kind": "trending",
                 "video_id": video_id,
@@ -314,7 +314,7 @@ def run_blog_catalog(conn, limit: int | None = None) -> int:
             "target_language": "*",
             "target_slug": slug,
             "blog_group_key": slug,
-            "translate_title": False,
+            "translate_title": True,
             "payload": {
                 "source_kind": "catalog",
                 "video_id": video_id,
