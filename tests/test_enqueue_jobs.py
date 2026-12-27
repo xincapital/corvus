@@ -62,7 +62,7 @@ def test_run_blog_catalog_enqueues_sorted_top_candidates():
     task = mock_enqueue.call_args[0][1][0]
     assert task["task_type"] == "blog_post"
     assert task["target_language"] == "*"
-    assert task["translate_title"] is False
+    assert task["translate_title"] is True
     assert task["payload"]["video_id"] == "v2"
     assert task["payload"]["source_kind"] == "catalog"
     assert task["payload"]["locales"] == BLOG_LOCALES
@@ -93,6 +93,7 @@ def test_run_blog_trending_enqueues_blog_post_task():
 
     assert total == 1
     task = mock_enqueue.call_args[0][1][0]
+    assert task["translate_title"] is True
     assert task["payload"]["source_kind"] == "trending"
     assert task["payload"]["tags"] == ["News", "Trending"]
 

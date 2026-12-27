@@ -126,7 +126,7 @@ class TestEnqueueManualBlogPost:
         task = enqueue.call_args.args[1][0]
         assert task["task_type"] == "blog_post"
         assert task["target_language"] == "*"
-        assert task["translate_title"] is False
+        assert task["translate_title"] is True
         assert task["source_key"] == task["target_slug"] == task["blog_group_key"]
         assert task["source_key"].startswith("anthropic-the-future-of-ai")
         payload = task["payload"]

@@ -135,7 +135,7 @@ def enqueue_manual_blog_post(conn, candidate: dict) -> int:
         "target_language": "*",
         "target_slug": slug,
         "blog_group_key": slug,
-        "translate_title": False,
+        "translate_title": True,
         "payload": {
             "source_kind": "manual",
             "video_id": video_id,
