@@ -14,8 +14,74 @@ _MAX_TRANSCRIPT_RETRIES = 5
 _MAX_VIDEOS_PER_RUN = int(os.environ.get("MAX_VIDEOS_PER_RUN", "150"))
 
 
+def _connect_db():
+    return psycopg2.connect(
+        config.DATABASE_URL,
+        keepalives=1,
+        keepalives_idle=30,
+        keepalives_interval=10,
+        keepalives_count=5,
+    )
+
+
+class _ReconnectingCursor:
+    def __init__(self, conn_wrapper):
+        self._conn_wrapper = conn_wrapper
+        self._ctx = None
+        self._cursor = None
+
+    def __enter__(self):
+        self._ctx = self._conn_wrapper._conn.cursor()
+        self._cursor = self._ctx.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._ctx is not None:
+            return self._ctx.__exit__(exc_type, exc_val, exc_tb)
+        return False
+
+    def execute(self, *args, **kwargs):
+        try:
+            return self._cursor.execute(*args, **kwargs)
+        except psycopg2.OperationalError:
+            self._conn_wrapper.reconnect()
+            self._ctx = self._conn_wrapper._conn.cursor()
+            self._cursor = self._ctx.__enter__()
+            return self._cursor.execute(*args, **kwargs)
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+
+class _ReconnectingConn:
+    """Thin psycopg2 connection wrapper that enables reconnect on stale SSL/EOF errors."""
+
+    def __init__(self, connect_fn=_connect_db):
+        self._connect_fn = connect_fn
+        self._conn = self._connect_fn()
+
+    def reconnect(self):
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+        self._conn = self._connect_fn()
+
+    def cursor(self):
+        return _ReconnectingCursor(self)
+
+    def commit(self):
+        return self._conn.commit()
+
+    def close(self):
+        return self._conn.close()
+
+
 def main():
-    conn = psycopg2.connect(config.DATABASE_URL)
+    conn = _ReconnectingConn()
     budget = _MAX_VIDEOS_PER_RUN  # remaining slots; None when unlimited
 
     try:
@@ -87,13 +153,13 @@ def process_channel(conn, channel_id, last_fetched, limit=None) -> int:
 def process_video(conn, channel_id, video, tmp_dir):
     video_id = video['video_id']
 
-    # Skip transcript download if the video is already in DB with a non-NULL
-    # transcript. This makes the channel loop idempotent: if a previous run
-    # timed out mid-channel, re-running will skip already-fetched videos and
-    # only download transcripts for the ones that weren't reached yet.
+    # Skip transcript download if the video is already in DB (either with a
+    # transcript or awaiting retry via retry_null_transcripts). This keeps the
+    # channel loop idempotent and lets last_fetched advance instead of looping
+    # forever on previously failed videos after a timeout.
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT 1 FROM videos WHERE video_id = %s AND transcript_compressed IS NOT NULL",
+            "SELECT 1 FROM videos WHERE video_id = %s",
             (video_id,),
         )
         if cur.fetchone():

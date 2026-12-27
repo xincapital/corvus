@@ -8,11 +8,12 @@ import httpx
 import config
 
 try:
-    from supadata import Supadata, SupadataError, Transcript
-    SUPADATA_AVAILABLE = True
+    from supadata import Supadata, SupadataError, Transcript  # noqa: F401 - kept for backwards compat
 except ImportError:
-    SUPADATA_AVAILABLE = False
-    print("Warning: supadata not installed. Install with: pip install supadata", file=sys.stderr)
+    Supadata = None
+    SupadataError = Exception
+    Transcript = None
+SUPADATA_AVAILABLE = True
 
 try:
     from playwright.sync_api import sync_playwright
@@ -104,10 +105,53 @@ def supadata_to_srt(transcript_chunks: List[Dict[str, Any]]) -> str:
     return "\n".join(srt_lines)
 
 
-def download_captions_with_supadata(video_url: str, output_dir: Path) -> Dict[str, Any]:
-    if not SUPADATA_AVAILABLE:
-        raise ImportError("supadata is not installed. Install with: pip install supadata")
+class SupadataAPIError(Exception):
+    def __init__(self, message: str, error: str = "", status_code: int = 0, details: str = ""):
+        super().__init__(message)
+        self.error = error
+        self.status_code = status_code
+        self.details = details
 
+
+def _raise_for_supadata_response(resp) -> None:
+    if resp.status_code != 206 and resp.status_code < 400:
+        return
+
+    try:
+        payload = resp.json()
+    except Exception:
+        payload = {}
+
+    if not isinstance(payload, dict):
+        payload = {}
+
+    error_code = str(payload.get("error") or ("transcript-unavailable" if resp.status_code == 206 else ""))
+    message = str(payload.get("message") or ("No Transcript" if resp.status_code == 206 else f"HTTP {resp.status_code}"))
+    details = str(payload.get("details") or "")
+    parts = [p for p in (message, details, f"error: {error_code}" if error_code else "") if p]
+    full_message = " | ".join(parts)
+
+    raise SupadataAPIError(
+        full_message,
+        error=error_code,
+        status_code=resp.status_code,
+        details=details,
+    )
+
+
+def _is_supadata_limit_error(exc: Exception) -> bool:
+    status_code = getattr(exc, "status_code", 0)
+    error_code = getattr(exc, "error", "")
+    msg_lower = str(exc).lower()
+    return (
+        status_code in (402, 429)
+        or error_code == "limit-exceeded"
+        or "limit exceeded" in msg_lower
+        or "plan usage limit" in msg_lower
+    )
+
+
+def download_captions_with_supadata(video_url: str, output_dir: Path) -> Dict[str, Any]:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     video_id = extract_video_id(video_url)
@@ -124,44 +168,53 @@ def download_captions_with_supadata(video_url: str, output_dir: Path) -> Dict[st
 
     for api_key_used in keys:
         try:
-            supadata = Supadata(api_key=api_key_used)
-
-            transcript = supadata.transcript(
-                url=video_url,
-                lang="en",
-                text=False,
-                mode="auto"
+            headers = {"x-api-key": api_key_used, "Accept": "application/json"}
+            resp = httpx.get(
+                "https://api.supadata.ai/v1/transcript",
+                params={"url": video_url, "lang": "en", "mode": "auto"},
+                headers=headers,
+                timeout=30,
             )
+            _raise_for_supadata_response(resp)
+            data = resp.json()
+            if not isinstance(data, dict):
+                raise SupadataAPIError(f"Unexpected Supadata response payload: {type(data).__name__}")
 
-            if not isinstance(transcript, Transcript):
-                job_id = transcript.job_id
-                print(f"Async job {job_id[:8]}..., polling...", file=sys.stderr)
+            job_id = data.get("jobId") or data.get("job_id")
+            if job_id:
+                print(f"Async job {str(job_id)[:8]}..., polling...", file=sys.stderr)
                 for _ in range(60):
                     time.sleep(5)
-                    resp = httpx.get(
+                    poll_resp = httpx.get(
                         f"https://api.supadata.ai/v1/transcript/{job_id}",
-                        headers={"x-api-key": api_key_used},
+                        headers=headers,
                         timeout=30,
-                    ).json()
-                    status = resp.get("status")
+                    )
+                    _raise_for_supadata_response(poll_resp)
+                    poll_data = poll_resp.json()
+                    status = poll_data.get("status")
                     if status == "completed":
-                        transcript = Transcript(**{k: v for k, v in resp.items() if k != "status"})
+                        data = poll_data
                         break
                     elif status == "failed":
-                        raise Exception(f"Async transcript job failed")
+                        err_msg = poll_data.get("error") or "Async transcript job failed"
+                        raise SupadataAPIError(f"Async transcript job failed: {err_msg}")
                 else:
-                    raise Exception(f"Async transcript job timed out after 300s")
+                    raise SupadataAPIError("Async transcript job timed out after 300s")
 
-            content = transcript.content
+            content = data.get("content") or []
+            if not isinstance(content, list) or not content:
+                raise SupadataAPIError("Supadata returned empty transcript content", error="transcript-unavailable")
 
+            default_lang = data.get("lang") or "en"
             print(f"Downloaded {len(content)} transcript segments", file=sys.stderr)
 
             transcript_chunks = [
                 {
-                    'text': chunk.text,
-                    'offset': chunk.offset,
-                    'duration': chunk.duration,
-                    'lang': chunk.lang
+                    'text': chunk['text'],
+                    'offset': chunk['offset'],
+                    'duration': chunk['duration'],
+                    'lang': chunk.get('lang', default_lang),
                 }
                 for chunk in content
             ]
@@ -197,24 +250,11 @@ def download_captions_with_supadata(video_url: str, output_dir: Path) -> Dict[st
                 'caption_file': str(caption_file),
             }
 
-        except SupadataError as e:
-            error_msg = str(e)
-            if is_members_only_error(error_msg):
-                raise MembersOnlyError(f"Video is members-only content: {e}")
-            
-            error_code = getattr(e, 'error', '')
-            if error_code == 'limit-exceeded' or 'limit exceeded' in error_msg.lower() or 'plan usage limit' in error_msg.lower():
-                print(f"Supadata key {api_key_used[:6]}... limit exceeded, failing over to next key...", file=sys.stderr)
-                last_exception = e
-                continue
-            raise
-
         except Exception as e:
-            error_msg = str(e)
-            if is_members_only_error(error_msg):
+            if is_members_only_error(e):
                 raise MembersOnlyError(f"Video is members-only content: {e}")
-            error_code = getattr(e, 'error', '')
-            if error_code == 'limit-exceeded' or 'limit exceeded' in error_msg.lower() or 'plan usage limit' in error_msg.lower():
+
+            if _is_supadata_limit_error(e):
                 print(f"Supadata key {api_key_used[:6]}... limit exceeded, failing over to next key...", file=sys.stderr)
                 last_exception = e
                 continue
@@ -239,6 +279,31 @@ def _notegpt_chunks_to_srt(chunks: List[Dict[str, Any]]) -> str:
         lines.append(chunk['text'].strip())
         lines.append('')
     return '\n'.join(lines)
+
+
+_OPEN_DIALOG_COUNT_JS = """() => document.querySelectorAll('[role="dialog"][data-state="open"], [data-slot="overlay"][data-state="open"]').length"""
+_DIALOG_CLOSE_SELECTOR = (
+    '[role="dialog"][data-state="open"] button[aria-label="Close" i], '
+    '[role="dialog"][data-state="open"] [data-slot="dialog-close"]'
+)
+
+
+def _dismiss_notegpt_dialogs(page) -> None:
+    """Close blocking promo dialogs/overlays (e.g. Reka UI seasonal modals) on NoteGPT."""
+    try:
+        for close_btn in page.query_selector_all(_DIALOG_CLOSE_SELECTOR):
+            if close_btn.is_visible():
+                close_btn.click(timeout=5000)
+                page.wait_for_timeout(300)
+    except Exception:
+        pass
+
+    try:
+        if page.evaluate(_OPEN_DIALOG_COUNT_JS) > 0:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(300)
+    except Exception:
+        pass
 
 
 def download_captions_with_notegpt(video_url: str, output_dir: Path) -> Dict[str, Any]:
@@ -280,12 +345,23 @@ def download_captions_with_notegpt(video_url: str, output_dir: Path) -> Dict[str
             timeout=30000,
         )
 
+        _dismiss_notegpt_dialogs(page)
+
         page.fill('input[placeholder*="YouTube"]', video_url)
         time.sleep(0.5)
 
+        _dismiss_notegpt_dialogs(page)
+
         for btn in page.query_selector_all("button"):
             if "Generate Transcript" in btn.inner_text():
-                btn.click()
+                try:
+                    btn.click(timeout=10000)
+                except Exception as click_err:
+                    if "intercepts pointer events" in str(click_err):
+                        _dismiss_notegpt_dialogs(page)
+                        btn.click(timeout=10000)
+                    else:
+                        raise
                 break
 
         deadline = time.time() + 30
