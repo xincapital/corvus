@@ -30,7 +30,64 @@ REGION_MAP: dict[str, str] = {
     "fr": "FR", "de": "DE", "ja": "JP", "ko": "KR",
     "pt": "BR", "ar": "SA", "hi": "IN",
 }
-MAX_CATALOG_VIDEOS_PER_RUN = int(os.environ.get("MAX_CATALOG_VIDEOS_PER_RUN", "3"))
+# Blog-catalog selection (daily run_blog_catalog).
+#
+# Total cap per run; the category quotas below sum to the default (14).
+# Setting the env var lower shrinks the run (category minimums are filled
+# first, focus categories first, so a small cap degrades gracefully);
+# setting it higher lets the backfill phase exceed the quotas.
+MAX_CATALOG_VIDEOS_PER_RUN = int(os.environ.get("MAX_CATALOG_VIDEOS_PER_RUN", "14"))
+# Per-category slot targets. Every category is guaranteed one slot when it
+# has an eligible candidate (and the total cap allows); the extra slots are
+# weighted toward the focus categories, with Politics/News held to one each
+# so high-view politics/news channels cannot crowd out the rest.
+CATALOG_CATEGORY_QUOTAS: dict[str, int] = {
+    "Podcast": 3,
+    "Technology": 3,
+    "Finance": 3,
+    "Education": 3,
+    "Politics": 1,
+    "News": 1,
+}
+# Fill order for minimums and extra slots: focus categories first.
+CATALOG_CATEGORY_PRIORITY = list(CATALOG_CATEGORY_QUOTAS)
+CATALOG_FOCUS_CATEGORIES = ("Podcast", "Technology", "Finance", "Education")
+# Top-tier channels allowed up to CATALOG_QUALITY_CHANNEL_CAP videos in one
+# run when their turn comes (everyone else is capped at 1). An explicit set
+# is used rather than "all focus-category channels" so that, e.g., a
+# high-volume entertainment podcast or a wire-service finance channel cannot
+# take three slots just by sitting in a focus category. IDs verified
+# against the channels table (is_blog_source) on 2026-12-28; channels that
+# are renamed/removed simply never match.
+CATALOG_QUALITY_CHANNEL_IDS: frozenset[str] = frozenset({
+    "UCXl4i9dYBrFOabk0xGmbkRA",  # Dwarkesh Patel (Podcast)
+    "UCSHZKyawb77ixDdsGog4iWA",  # Lex Fridman (Podcast)
+    "UC-yRDvpR99LUc5l7i7jLzew",  # Bg2 Pod (Podcast)
+    "UCyFqFYfTW2VoIQKylJ04Rtw",  # Acquired (Podcast)
+    "UC9cn0TuPq4dnbTY-CBsm8XA",  # a16z (Podcast)
+    "UC6t1O76G0jYXOAoYCm153dA",  # Lenny's Podcast (Podcast)
+    "UCQ-rrUCsJLNjFdPtKq0YOfA",  # Founders Podcast (Podcast)
+    "UCf0PBRjhf0rF8fWBIxTuoWA",  # 20VC with Harry Stebbings (Podcast)
+    "UCSI7h9hydQ40K5MJHnCrQvw",  # No Priors (Podcast)
+    "UCxBcwypKK-W3GHd_RZ9FZrQ",  # Latent Space (Podcast)
+    "UCpQBb0fToph3jrDulwz1iUQ",  # Invest Like The Best (Podcast)
+    "UCcefcZRL2oaA_uBNeo5UOWg",  # Y Combinator (Technology)
+    "UCXZCJLdBC09xxGZ6gcdrc6A",  # OpenAI (Technology)
+    "UCrDwWp7EBBv4NwvScIpBDOA",  # Anthropic (Technology)
+    "UCWrF0oN6unbXrWsTN7RctTw",  # Sequoia Capital (Technology)
+    "UCNJ1Ymd5yFuUPtn21xtRbbw",  # AI Explained (Technology)
+    "UC1LpsuAUaKoMzzJSEt5WImw",  # Asianometry (Technology)
+    "UC2D2CMWXMOVWx7giW1n3LIg",  # Andrew Huberman (Education)
+    "UCAuUUnT6oDeKwE6v1NGQxug",  # TED (Education)
+})
+CATALOG_QUALITY_CHANNEL_CAP = 3
+CATALOG_DEFAULT_CHANNEL_CAP = 1
+# Rotation: a channel catalog-published within this many days is
+# deprioritised behind channels that were not, so the same channel does not
+# monopolise its category day after day. Kept well under the 7-day
+# candidate window so a deprioritised channel's videos are still eligible
+# once the cooldown lapses instead of expiring unseen.
+CATALOG_ROTATION_COOLDOWN_DAYS = 3
 MAX_VIDEOS_PER_CATEGORY = 10
 MAX_VIDEOS_PER_CHANNEL = 2
 
@@ -270,22 +327,174 @@ def run_blog_trending(conn) -> int:
     return total
 
 
+def _catalog_candidate_sort_key(cand: dict, now: datetime) -> tuple:
+    """Within-category order: rotation first, then views.
+
+    Channels catalog-published within the cooldown window sort behind
+    channels that were not; within each tier, higher views win, then the
+    channel that has waited longest since its last catalog post, then the
+    newest video. ``video_id`` makes the order fully deterministic.
+    """
+    last = cand.get("last_catalog_published_at")
+    if last is not None and last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    recent = last is not None and last > now - timedelta(
+        days=CATALOG_ROTATION_COOLDOWN_DAYS
+    )
+    published = cand.get("published_at")
+    if published is not None and published.tzinfo is None:
+        published = published.replace(tzinfo=timezone.utc)
+    return (
+        1 if recent else 0,
+        -int(cand.get("view_count") or 0),
+        last.timestamp() if last is not None else float("-inf"),
+        -(published.timestamp() if published is not None else 0.0),
+        cand.get("video_id") or "",
+    )
+
+
+def select_catalog_candidates(
+    candidates: list[dict],
+    limit: int,
+    *,
+    now: datetime | None = None,
+    quotas: dict[str, int] | None = None,
+    quality_channel_ids: frozenset[str] | None = None,
+) -> list[dict]:
+    """Pick one blog-catalog run's videos from eligible candidates.
+
+    Pure function (no DB) so the quota rules are unit-testable. Candidates
+    carry ``video_id``, ``channel_id``, ``channel_category``,
+    ``view_count``, ``published_at`` and ``last_catalog_published_at``
+    (the channel's most recent catalog blog post, or None).
+
+    Phases, each bounded by ``limit`` (the total per-run cap):
+      1. Minimums: one slot per known category, focus categories first.
+      2. Quota fill: round-robin extra slots up to each category's quota
+         (focus categories carry the extra weight; Politics/News stay at 1).
+      3. Backfill: slots a category could not use (no eligible candidates)
+         are redistributed round-robin, focus categories first; this also
+         absorbs a ``limit`` raised above the quota sum.
+      4. Candidates in unknown/other categories only fill slots still left.
+
+    Throughout, a channel contributes at most
+    ``CATALOG_QUALITY_CHANNEL_CAP`` videos if it is a quality channel,
+    else ``CATALOG_DEFAULT_CHANNEL_CAP``.
+    """
+    if limit <= 0:
+        return []
+    now = now or datetime.now(timezone.utc)
+    quotas = CATALOG_CATEGORY_QUOTAS if quotas is None else quotas
+    quality = (
+        CATALOG_QUALITY_CHANNEL_IDS
+        if quality_channel_ids is None
+        else quality_channel_ids
+    )
+    priority = [c for c in CATALOG_CATEGORY_PRIORITY if c in quotas]
+    priority += [c for c in quotas if c not in priority]
+
+    queues: dict[str, list[dict]] = {c: [] for c in priority}
+    other: list[dict] = []
+    seen_video_ids: set[str] = set()
+    for cand in candidates:
+        video_id = cand.get("video_id")
+        if not video_id or video_id in seen_video_ids:
+            continue
+        seen_video_ids.add(video_id)
+        category = cand.get("channel_category")
+        if category in queues:
+            queues[category].append(cand)
+        else:
+            other.append(cand)
+    for queue in queues.values():
+        queue.sort(key=lambda c: _catalog_candidate_sort_key(c, now))
+    other.sort(key=lambda c: _catalog_candidate_sort_key(c, now))
+
+    selected: list[dict] = []
+    channel_counts: dict[str, int] = {}
+    category_counts: dict[str, int] = {c: 0 for c in priority}
+
+    def take(queue: list[dict], category: str | None = None) -> bool:
+        for index, cand in enumerate(queue):
+            channel_id = cand.get("channel_id") or ""
+            cap = (
+                CATALOG_QUALITY_CHANNEL_CAP
+                if channel_id in quality
+                else CATALOG_DEFAULT_CHANNEL_CAP
+            )
+            if channel_counts.get(channel_id, 0) >= cap:
+                continue
+            del queue[index]
+            selected.append(cand)
+            channel_counts[channel_id] = channel_counts.get(channel_id, 0) + 1
+            if category is not None:
+                category_counts[category] += 1
+            return True
+        return False
+
+    # 1. Category minimums.
+    for category in priority:
+        if len(selected) >= limit:
+            break
+        take(queues[category], category)
+    # 2. Quota fill, round-robin so a reduced limit spreads evenly.
+    while len(selected) < limit:
+        progressed = False
+        for category in priority:
+            if len(selected) >= limit:
+                break
+            if category_counts[category] < quotas[category] and take(
+                queues[category], category
+            ):
+                progressed = True
+        if not progressed:
+            break
+    # 3. Backfill unused slots beyond quota, focus categories first so a
+    # category with no candidates that day does not hand its slot to a
+    # second Politics/News video while focus supply remains.
+    for group in (
+        [c for c in priority if c in CATALOG_FOCUS_CATEGORIES],
+        [c for c in priority if c not in CATALOG_FOCUS_CATEGORIES],
+    ):
+        while len(selected) < limit:
+            progressed = False
+            for category in group:
+                if len(selected) >= limit:
+                    break
+                if take(queues[category], category):
+                    progressed = True
+            if not progressed:
+                break
+    # 4. Unknown/other categories fill only what is left.
+    while len(selected) < limit and take(other):
+        pass
+    return selected
+
+
 def run_blog_catalog(conn, limit: int | None = None) -> int:
     if limit is None:
         limit = MAX_CATALOG_VIDEOS_PER_RUN
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("""
-            SELECT DISTINCT ON (v.channel_id)
-                   v.video_id,
+            SELECT v.video_id,
                    v.title,
                    v.channel_id,
                    c.name AS channel_name,
                    c.thumbnail_url AS channel_thumbnail_url,
                    c.category AS channel_category,
                    v.view_count,
-                   v.published_at
+                   v.published_at,
+                   last_catalog.published_at AS last_catalog_published_at
             FROM videos v
             INNER JOIN channels c ON c.channel_id = v.channel_id
+            LEFT JOIN LATERAL (
+                SELECT MAX(bp.published_at) AS published_at
+                FROM blog_posts bp
+                WHERE bp.channel_id = v.channel_id
+                  AND bp.locale = 'en'
+                  AND bp.is_published = TRUE
+                  AND bp.tags @> ARRAY['catalog']::text[]
+            ) last_catalog ON TRUE
             WHERE c.is_blog_source = TRUE
               AND v.published_at >= NOW() - INTERVAL '7 days'
               AND v.transcript_compressed IS NOT NULL
@@ -294,13 +503,15 @@ def run_blog_catalog(conn, limit: int | None = None) -> int:
                   WHERE bp.youtube_video_id = v.video_id
                     AND bp.is_published = TRUE
               )
-            ORDER BY v.channel_id, v.view_count DESC NULLS LAST, v.published_at DESC
         """)
         candidates = [dict(r) for r in cur.fetchall()]
 
-    candidates.sort(key=lambda c: int(c.get("view_count") or 0), reverse=True)
-    if limit > 0 and len(candidates) > limit:
-        candidates = candidates[:limit]
+    candidates = select_catalog_candidates(candidates, limit)
+    by_category: dict[str, int] = {}
+    for cand in candidates:
+        category = cand.get("channel_category") or "General"
+        by_category[category] = by_category.get(category, 0) + 1
+    print(f"[blog-catalog] selected {len(candidates)} videos by category: {by_category}")
 
     total = 0
     for cand in candidates:
@@ -328,7 +539,11 @@ def run_blog_catalog(conn, limit: int | None = None) -> int:
             },
         }])
         total += queued
-        print(f"  [blog-catalog] DELEGATED {video_id}: slug={slug} (queued={queued})")
+        print(
+            f"  [blog-catalog] DELEGATED {video_id}: slug={slug} "
+            f"category={cand['channel_category']} channel={cand['channel_name']} "
+            f"(queued={queued})"
+        )
     print(f"[blog-catalog] total tasks enqueued: {total}")
     return total
 

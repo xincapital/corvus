@@ -1,5 +1,6 @@
 """Unit tests for zero-LLM `ai_tasks` enqueue helpers and jobs."""
-from datetime import datetime, timezone
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 from ai_tasks import BLOG_LOCALES, compute_week_start, enqueue_ai_tasks
@@ -162,3 +163,151 @@ def test_slugify_mixed_title_keeps_latin_part():
         enqueue_jobs.slugify("서울 OpenAI 발표 2026", "Q2j164el6OM")
         == "openai-2026"
     )
+# --- blog-catalog category quota selection ---------------------------------
+
+_CATALOG_NOW = datetime(2026, 12, 28, 4, 0, tzinfo=timezone.utc)
+
+
+def _catalog_cand(video_id, channel_id, category, views, *, last_catalog=None):
+    return {
+        "video_id": video_id,
+        "title": video_id,
+        "channel_id": channel_id,
+        "channel_name": channel_id,
+        "channel_thumbnail_url": None,
+        "channel_category": category,
+        "view_count": views,
+        "published_at": _CATALOG_NOW - timedelta(days=1),
+        "last_catalog_published_at": last_catalog,
+    }
+
+
+def _select(candidates, limit=14, **kwargs):
+    return enqueue_jobs.select_catalog_candidates(
+        candidates, limit, now=_CATALOG_NOW, **kwargs
+    )
+
+
+def test_catalog_every_category_gets_a_slot_and_focus_categories_get_more():
+    candidates = []
+    # Politics/News dwarf the focus categories on views, as in production.
+    for category, base_views in [
+        ("Politics", 10_000_000),
+        ("News", 9_000_000),
+        ("Podcast", 100_000),
+        ("Technology", 90_000),
+        ("Finance", 80_000),
+        ("Education", 70_000),
+    ]:
+        for i in range(5):
+            candidates.append(
+                _catalog_cand(
+                    f"{category}-{i}", f"{category}-ch{i}", category,
+                    base_views - i,
+                )
+            )
+
+    selected = _select(candidates)
+
+    assert len(selected) == 14
+    assert Counter(c["channel_category"] for c in selected) == {
+        "Podcast": 3,
+        "Technology": 3,
+        "Finance": 3,
+        "Education": 3,
+        "Politics": 1,
+        "News": 1,
+    }
+    # Within a category the highest-view videos win.
+    politics = [c for c in selected if c["channel_category"] == "Politics"]
+    assert [c["video_id"] for c in politics] == ["Politics-0"]
+
+
+def test_catalog_quality_channel_may_contribute_three_others_one():
+    quality = frozenset({"quality-ch"})
+    candidates = [
+        _catalog_cand("q1", "quality-ch", "Podcast", 300),
+        _catalog_cand("q2", "quality-ch", "Podcast", 290),
+        _catalog_cand("q3", "quality-ch", "Podcast", 280),
+        _catalog_cand("q4", "quality-ch", "Podcast", 270),
+        _catalog_cand("a1", "regular-ch", "Podcast", 260),
+        _catalog_cand("a2", "regular-ch", "Podcast", 250),
+        _catalog_cand("b1", "other-ch", "Podcast", 240),
+    ]
+
+    selected = _select(candidates, limit=10, quality_channel_ids=quality)
+
+    # Podcast quota is 3; backfill then lets the quality channel reach its
+    # cap of 3 (never 4) while regular channels stay at 1 each.
+    assert [c["video_id"] for c in selected] == ["q1", "q2", "q3", "a1", "b1"]
+
+
+def test_catalog_rotation_prefers_channel_not_recently_published():
+    candidates = [
+        _catalog_cand(
+            "recent-hit", "recent-ch", "Technology", 1_000_000,
+            last_catalog=_CATALOG_NOW - timedelta(days=1),
+        ),
+        _catalog_cand("fresh", "fresh-ch", "Technology", 100),
+        _catalog_cand(
+            "stale", "stale-ch", "Technology", 200,
+            last_catalog=_CATALOG_NOW - timedelta(days=30),
+        ),
+    ]
+
+    selected = _select(candidates, limit=2)
+
+    # The million-view channel published yesterday yields to both channels
+    # outside the cooldown; among those, views decide.
+    assert [c["video_id"] for c in selected] == ["stale", "fresh"]
+
+
+def test_catalog_total_cap_and_reduced_limit_keeps_minimums_first():
+    candidates = [
+        _catalog_cand(f"{cat}-{i}", f"{cat}-ch{i}", cat, 1000 - i)
+        for cat in enqueue_jobs.CATALOG_CATEGORY_QUOTAS
+        for i in range(4)
+    ]
+
+    assert len(_select(candidates, limit=5)) == 5
+    # Six slots cover exactly one per category before any extras.
+    six = _select(candidates, limit=6)
+    assert Counter(c["channel_category"] for c in six) == {
+        cat: 1 for cat in enqueue_jobs.CATALOG_CATEGORY_QUOTAS
+    }
+    # Extra slots go to focus categories round-robin, not Politics/News.
+    nine = _select(candidates, limit=9)
+    counts = Counter(c["channel_category"] for c in nine)
+    assert counts["Politics"] == counts["News"] == 1
+    assert counts["Podcast"] == counts["Technology"] == 2
+    assert _select(candidates, limit=0) == []
+
+
+def test_catalog_unused_category_slots_backfill_to_focus_categories():
+    candidates = [
+        _catalog_cand(f"pod-{i}", f"pod-ch{i}", "Podcast", 1000 - i)
+        for i in range(6)
+    ] + [
+        _catalog_cand("pol-0", "pol-ch0", "Politics", 5000),
+        _catalog_cand("pol-1", "pol-ch1", "Politics", 4900),
+    ]
+
+    selected = _select(candidates, limit=6)
+
+    # Technology/Finance/Education/News have no candidates, so their slots
+    # backfill: Podcast exceeds its quota of 3 before Politics gets a 2nd.
+    counts = Counter(c["channel_category"] for c in selected)
+    assert counts == {"Podcast": 5, "Politics": 1}
+
+
+def test_catalog_unknown_category_only_fills_leftover_slots():
+    candidates = [
+        _catalog_cand("gen-0", "gen-ch", "General", 10_000_000),
+        _catalog_cand("fin-0", "fin-ch", "Finance", 10),
+    ]
+
+    assert [c["video_id"] for c in _select(candidates, limit=1)] == ["fin-0"]
+    assert [c["video_id"] for c in _select(candidates, limit=2)] == [
+        "fin-0",
+        "gen-0",
+    ]
