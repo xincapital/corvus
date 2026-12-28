@@ -49,7 +49,8 @@ def parse_duration(iso8601: str) -> int:
 def slugify(title: str, video_id: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", (title or "").lower())
     slug = re.sub(r"-+", "-", slug)[:60].strip("-")
-    return slug if slug else video_id
+    letters = sum(c.isalpha() for c in slug)
+    return slug if letters >= 3 else video_id
 
 
 def _slugify_category(text: str) -> str:
