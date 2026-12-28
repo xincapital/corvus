@@ -1,4 +1,5 @@
 """Discover approved public episodes and enqueue editorial work (no LLM)."""
+import argparse
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -314,6 +315,38 @@ def queue_episodes(conn):
             return count
 
 
+def queue_channel_curation(conn):
+    with conn, conn.cursor() as cur:
+        # Serialize overlapping scheduled/manual checks, including first-time rows.
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext('corvus.channel_curation'))")
+        cur.execute(
+            """
+            WITH changed AS (
+              SELECT i.*, i.fingerprint || ':' || COALESCE(t.id::text, 'initial') AS version
+              FROM public.editorial_curation_inputs i
+              LEFT JOIN editorial_content e ON e.kind = 'channel_curation'
+                AND e.subject_id = i.channel_id AND e.locale = i.locale
+              LEFT JOIN ai_tasks t ON t.id = e.requested_task_id
+              WHERE t.payload->>'candidate_fingerprint' IS DISTINCT FROM i.fingerprint
+                OR (t.status = 'done' AND t.error_message = 'editorial_skipped_superseded')
+            ), queued AS (
+              INSERT INTO ai_tasks (task_type, source_key, target_language, payload)
+              SELECT 'channel_curation', channel_id || ':' || version, locale,
+                jsonb_build_object('channel_id', channel_id, 'input_version', version,
+                  'candidate_fingerprint', fingerprint, 'video_ids', video_ids)
+              FROM changed
+              ON CONFLICT (task_type, source_key, target_language) DO NOTHING
+              RETURNING id, target_language, payload
+            )
+            INSERT INTO editorial_content (kind, subject_id, locale, requested_task_id)
+            SELECT 'channel_curation', payload->>'channel_id', target_language, id FROM queued
+            ON CONFLICT (kind, subject_id, locale)
+            DO UPDATE SET requested_task_id = EXCLUDED.requested_task_id
+            """
+        )
+        return cur.rowcount
+
+
 def run_editorial(conn, fetch_channel, fetch_exceptions, fetch_captions, now):
     failed = discover_episodes(conn, fetch_channel, fetch_exceptions, now)
     fill_captions(conn, fetch_captions, now)
@@ -325,16 +358,22 @@ def run_editorial(conn, fetch_channel, fetch_exceptions, fetch_captions, now):
 
 
 if __name__ == "__main__":
-    youtube = _youtube_client()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--curation", action="store_true", help="check weekly curation snapshots only")
+    args = parser.parse_args()
     conn = psycopg2.connect(config.DATABASE_URL)
-    now = datetime.now(timezone.utc)
     try:
-        run_editorial(
-            conn,
-            lambda channel_id, cutoff: fetch_uploads(youtube, channel_id, cutoff, now),
-            lambda ids: fetch_video_details(youtube, ids),
-            read_captions,
-            now,
-        )
+        if args.curation:
+            print(f"[curation] enqueued {queue_channel_curation(conn)} tasks")
+        else:
+            youtube = _youtube_client()
+            now = datetime.now(timezone.utc)
+            run_editorial(
+                conn,
+                lambda channel_id, cutoff: fetch_uploads(youtube, channel_id, cutoff, now),
+                lambda ids: fetch_video_details(youtube, ids),
+                read_captions,
+                now,
+            )
     finally:
         conn.close()

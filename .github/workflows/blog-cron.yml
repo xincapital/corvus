@@ -10,6 +10,8 @@ on:
     - cron: '0 4 * * *'
     # blog-weekly every Monday at 05:00 UTC
     - cron: '0 5 * * 1'
+    # editorial curation every Monday at 06:00 UTC
+    - cron: '0 6 * * 1'
   workflow_dispatch:
     inputs:
       task:
@@ -23,11 +25,13 @@ on:
           - blog-catalog
           - blog-weekly
           - editorial
+          - editorial-curation
 
 jobs:
   run-blog-task:
     if: >-
-      (github.event.schedule != '0 2 * * *' && inputs.task != 'editorial') ||
+      (github.event.schedule != '0 2 * * *' && github.event.schedule != '0 6 * * 1' &&
+       inputs.task != 'editorial' && inputs.task != 'editorial-curation') ||
       vars.EDITORIAL_INGEST_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -74,6 +78,8 @@ jobs:
             echo "task=blog-catalog" >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event.schedule }}" = "0 5 * * 1" ]; then
             echo "task=blog-weekly" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "0 6 * * 1" ]; then
+            echo "task=editorial-curation" >> "$GITHUB_OUTPUT"
           else
             echo "task=blog-trending" >> "$GITHUB_OUTPUT"
           fi
@@ -97,6 +103,8 @@ jobs:
             python enqueue_jobs.py blog-weekly
           elif [ "$TASK" = "editorial" ]; then
             python editorial_ingest.py
+          elif [ "$TASK" = "editorial-curation" ]; then
+            python editorial_ingest.py --curation
           else
             python enqueue_jobs.py "$TASK"
           fi
