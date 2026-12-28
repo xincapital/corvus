@@ -2,12 +2,16 @@ name: Blog Cron Tasks
 
 on:
   schedule:
+    # editorial discovery daily at 02:00 UTC, only when explicitly enabled
+    - cron: '0 2 * * *'
     # blog-trending daily at 03:00 UTC
     - cron: '0 3 * * *'
     # blog-catalog daily at 04:00 UTC
     - cron: '0 4 * * *'
     # blog-weekly every Monday at 05:00 UTC
     - cron: '0 5 * * 1'
+    # editorial curation every Monday at 06:00 UTC
+    - cron: '0 6 * * 1'
   workflow_dispatch:
     inputs:
       task:
@@ -20,9 +24,15 @@ on:
           - blog-trending
           - blog-catalog
           - blog-weekly
+          - editorial
+          - editorial-curation
 
 jobs:
   run-blog-task:
+    if: >-
+      (github.event.schedule != '0 2 * * *' && github.event.schedule != '0 6 * * 1' &&
+       inputs.task != 'editorial' && inputs.task != 'editorial-curation') ||
+      vars.EDITORIAL_INGEST_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -60,12 +70,16 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "task=${{ inputs.task }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "0 2 * * *" ]; then
+            echo "task=editorial" >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event.schedule }}" = "0 3 * * *" ]; then
             echo "task=blog-trending" >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event.schedule }}" = "0 4 * * *" ]; then
             echo "task=blog-catalog" >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event.schedule }}" = "0 5 * * 1" ]; then
             echo "task=blog-weekly" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "0 6 * * 1" ]; then
+            echo "task=editorial-curation" >> "$GITHUB_OUTPUT"
           else
             echo "task=blog-trending" >> "$GITHUB_OUTPUT"
           fi
@@ -87,6 +101,10 @@ jobs:
             python enqueue_jobs.py blog-trending
             python enqueue_jobs.py blog-catalog
             python enqueue_jobs.py blog-weekly
+          elif [ "$TASK" = "editorial" ]; then
+            python editorial_ingest.py
+          elif [ "$TASK" = "editorial-curation" ]; then
+            python editorial_ingest.py --curation
           else
             python enqueue_jobs.py "$TASK"
           fi

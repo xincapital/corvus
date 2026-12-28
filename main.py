@@ -322,10 +322,20 @@ def process_video(conn, channel_id, video, tmp_dir) -> bool:
     # forever on previously failed videos after a timeout.
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT 1 FROM videos WHERE video_id = %s",
-            (video_id,),
+            """
+            WITH promoted AS (
+                UPDATE videos SET editorial_only = FALSE
+                WHERE video_id = %s AND channel_id = %s AND editorial_only = TRUE
+                RETURNING video_id
+            )
+            SELECT EXISTS (SELECT 1 FROM promoted) FROM videos WHERE video_id = %s
+            """,
+            (video_id, channel_id, video_id),
         )
-        if cur.fetchone():
+        existing = cur.fetchone()
+        if existing is not None:
+            if existing[0]:
+                conn.commit()
             print(f"  Skipping (already ingested): {video['title'][:60]}")
             return False
 
@@ -347,7 +357,10 @@ def process_video(conn, channel_id, video, tmp_dir) -> bool:
             INSERT INTO videos (video_id, channel_id, title, description,
                                 published_at, duration_seconds, transcript_compressed, view_count)
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (video_id) DO NOTHING
+            ON CONFLICT (video_id) DO UPDATE
+            SET editorial_only = FALSE,
+                transcript_compressed = COALESCE(videos.transcript_compressed, EXCLUDED.transcript_compressed)
+            WHERE videos.editorial_only = TRUE AND videos.channel_id = EXCLUDED.channel_id
         """, (
             video_id,
             channel_id,
@@ -374,7 +387,8 @@ def retry_null_transcripts(conn, limit=None) -> None:
         cur.execute("""
             SELECT video_id
             FROM videos
-            WHERE transcript_compressed IS NULL AND transcript_fetch_attempts < %s
+            WHERE editorial_only = FALSE
+              AND transcript_compressed IS NULL AND transcript_fetch_attempts < %s
             ORDER BY published_at DESC NULLS LAST
         """, (_MAX_TRANSCRIPT_RETRIES,))
         rows = cur.fetchall()

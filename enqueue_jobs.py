@@ -454,6 +454,7 @@ def run_weekly_digest(conn, week_start: datetime | None = None, week_end: dateti
                 INNER JOIN videos v ON v.channel_id = ch.channel_id
                 INNER JOIN summaries s ON s.video_id = v.video_id
                 WHERE cs.user_id = %s
+                  AND v.editorial_only = FALSE
                   AND cs.is_active = TRUE
                   AND cs.is_paused_by_downgrade = FALSE
                   AND cs.content_state_initialized_at IS NOT NULL

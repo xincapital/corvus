@@ -56,7 +56,7 @@ def _make_conn(existing_transcript=None, null_candidates=None):
         cursor.fetchall.return_value = [(vid,) for vid in null_candidates]
         cursor.fetchone.return_value = None
     elif existing_transcript is not None:
-        cursor.fetchone.return_value = (1,)  # row found → already ingested
+        cursor.fetchone.return_value = (False,)  # already ingested; no promotion
     else:
         cursor.fetchone.return_value = None  # not found → needs processing
 
@@ -77,7 +77,7 @@ class TestProcessVideoIdempotency:
             process_video(conn, "channel1", _make_video(), str(tmp_path))
 
         select_sql = cursor.execute.call_args_list[0].args[0]
-        assert "SELECT 1 FROM videos WHERE video_id" in select_sql
+        assert "FROM videos WHERE video_id" in select_sql
         assert "transcript_compressed IS NOT NULL" not in select_sql
         mock_dl.assert_not_called()
         conn.commit.assert_not_called()
