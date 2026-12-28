@@ -7,6 +7,7 @@ import re
 import tempfile
 
 import psycopg2
+from googleapiclient.errors import HttpError
 
 from ai_tasks import BLOG_LOCALES
 from caption_downloader import download_captions
@@ -41,12 +42,35 @@ def published_at(value):
     return datetime.fromisoformat(value).astimezone(timezone.utc)
 
 
+class DiscoveryAPIError(RuntimeError):
+    """Safe to log: the original HTTP exception can include the API key."""
+
+
+def execute_discovery_request(request, operation):
+    try:
+        return request.execute()
+    except HttpError as error:
+        reason = "unknown"
+        try:
+            candidate = json.loads(error.content)["error"]["errors"][0]["reason"]
+            if candidate in (
+                "accessNotConfigured", "badRequest", "dailyLimitExceeded",
+                "forbidden", "invalidFilters", "invalidParameter", "keyInvalid",
+                "quotaExceeded", "rateLimitExceeded", "required", "userRateLimitExceeded",
+            ):
+                reason = candidate
+        except (ValueError, KeyError, IndexError, TypeError):
+            pass
+        raise DiscoveryAPIError(f"{operation} HTTP {error.resp.status} ({reason})") from None
+
+
 def fetch_video_details(youtube, video_ids):
     for start in range(0, len(video_ids), 50):
-        response = youtube.videos().list(
+        request = youtube.videos().list(
             part="snippet,contentDetails,statistics,status",
             id=",".join(video_ids[start:start + 50]),
-        ).execute()
+        )
+        response = execute_discovery_request(request, "videos.list")
         yield from response.get("items", [])
 
 
@@ -55,10 +79,12 @@ def search_releases(youtube, channel_id, start, end):
     ids = []
     token = None
     while True:
-        response = youtube.search().list(
-            part="id", channelId=channel_id, type="video", order="date", maxResults=50,
+        request = youtube.search().list(
+            part="snippet", channelId=channel_id, type="video", order="date", maxResults=50,
             publishedAfter=start.isoformat(), publishedBefore=end.isoformat(), pageToken=token,
-        ).execute()
+            fields="nextPageToken,items(id/videoId)",
+        )
+        response = execute_discovery_request(request, "search.list")
         ids.extend(item["id"]["videoId"] for item in response.get("items", []))
         if len(ids) >= 500:
             if end - start <= timedelta(seconds=1):
@@ -142,7 +168,8 @@ def discover_episodes(conn, fetch_channel, fetch_exceptions, now):
         try:
             items = list(fetch_channel(channel_id, cutoff))
         except Exception as error:
-            print(f"[editorial] discovery failed for {channel_id}: {type(error).__name__}")
+            detail = str(error) if isinstance(error, DiscoveryAPIError) else type(error).__name__
+            print(f"[editorial] discovery failed for {channel_id}: {detail}")
             failed.append(channel_id)
             continue
         with conn:
