@@ -2,6 +2,8 @@ name: Blog Cron Tasks
 
 on:
   schedule:
+    # editorial discovery daily at 02:00 UTC, only when explicitly enabled
+    - cron: '0 2 * * *'
     # blog-trending daily at 03:00 UTC
     - cron: '0 3 * * *'
     # blog-catalog daily at 04:00 UTC
@@ -20,9 +22,13 @@ on:
           - blog-trending
           - blog-catalog
           - blog-weekly
+          - editorial
 
 jobs:
   run-blog-task:
+    if: >-
+      (github.event.schedule != '0 2 * * *' && inputs.task != 'editorial') ||
+      vars.EDITORIAL_INGEST_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -60,6 +66,8 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             echo "task=${{ inputs.task }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "0 2 * * *" ]; then
+            echo "task=editorial" >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event.schedule }}" = "0 3 * * *" ]; then
             echo "task=blog-trending" >> "$GITHUB_OUTPUT"
           elif [ "${{ github.event.schedule }}" = "0 4 * * *" ]; then
@@ -87,6 +95,8 @@ jobs:
             python enqueue_jobs.py blog-trending
             python enqueue_jobs.py blog-catalog
             python enqueue_jobs.py blog-weekly
+          elif [ "$TASK" = "editorial" ]; then
+            python editorial_ingest.py
           else
             python enqueue_jobs.py "$TASK"
           fi
