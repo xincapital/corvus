@@ -1,11 +1,17 @@
+import argparse
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
 import psycopg2
 import config
-from fetch_opinions import get_videos_from_channel
+from fetch_opinions import get_video_metadata, get_videos_from_channel
 from caption_downloader import download_captions, MembersOnlyError
+from ai_tasks import BLOG_LOCALES, enqueue_ai_tasks
+from enqueue_jobs import _ensure_video_in_db, _get_channel_category, _slug_conflict_exists, slugify
+
+_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 
 
 _MAX_TRANSCRIPT_RETRIES = 5
@@ -86,8 +92,139 @@ class _ReconnectingConn:
         return self._conn.close()
 
 
-def main():
+def validate_video_id(video_id: str) -> bool:
+    return bool(_VIDEO_ID_RE.match(video_id or ""))
+
+
+def _existing_blog_task_or_post(conn, video_id: str) -> bool:
+    """True when a blog_post task or a published blog post already covers video_id."""
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT 1 FROM ai_tasks
+            WHERE task_type = 'blog_post' AND payload->>'video_id' = %s
+            UNION ALL
+            SELECT 1 FROM blog_posts
+            WHERE youtube_video_id = %s AND is_published = TRUE
+            LIMIT 1
+            """,
+            (video_id, video_id),
+        )
+        return cur.fetchone() is not None
+
+
+def enqueue_manual_blog_post(conn, candidate: dict) -> int:
+    """Idempotently enqueue the 11-language blog_post task for one video.
+
+    Same payload shape as enqueue_jobs.run_blog_trending/run_blog_catalog.
+    Returns 1 when a new task was queued, 0 when one already existed.
+    """
+    video_id = candidate["id"]
+    if _existing_blog_task_or_post(conn, video_id):
+        print(f"  [manual] blog_post already queued/published for {video_id}, skipping enqueue")
+        return 0
+
+    slug = slugify(candidate["title"], video_id)
+    if _slug_conflict_exists(conn, slug, "en"):
+        slug = f"{slug}-{video_id[:6]}"
+    category = _get_channel_category(conn, candidate.get("channelId", ""))
+    queued = enqueue_ai_tasks(conn, [{
+        "task_type": "blog_post",
+        "source_key": slug,
+        "source_language": None,
+        "target_language": "*",
+        "target_slug": slug,
+        "blog_group_key": slug,
+        "translate_title": True,
+        "payload": {
+            "source_kind": "manual",
+            "video_id": video_id,
+            "title": candidate["title"],
+            "tags": [category, "manual"],
+            "channel_id": candidate.get("channelId"),
+            "channel_name": candidate.get("channelTitle"),
+            "channel_thumbnail_url": candidate.get("thumbnailUrl"),
+            "locales": BLOG_LOCALES,
+        },
+    }])
+    print(f"  [manual] DELEGATED {video_id}: slug={slug} (queued={queued})")
+    return queued
+
+
+def run_manual_video(conn, video_id: str) -> int:
+    """Ingest one manually requested video and enqueue its blog_post task.
+
+    Triggered via workflow_dispatch with a video_id input (write-access
+    holders only). Idempotent: re-running for the same video neither
+    re-downloads captions nor duplicates the ai_tasks row.
+    """
+    if not validate_video_id(video_id):
+        print(f"[manual] invalid video_id: {video_id!r}", file=sys.stderr)
+        return 2
+
+    print(f"[manual] single-video ingestion requested: {video_id}")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT v.title, v.channel_id, v.transcript_compressed,
+                   c.name, c.thumbnail_url
+            FROM videos v
+            LEFT JOIN channels c ON c.channel_id = v.channel_id
+            WHERE v.video_id = %s
+            """,
+            (video_id,),
+        )
+        row = cur.fetchone()
+
+    if row is not None and row[2]:
+        print(f"[manual] {video_id} already in DB with transcript, skipping download")
+        candidate = {
+            "id": video_id,
+            "title": row[0],
+            "channelId": row[1],
+            "channelTitle": row[3] or "",
+            "thumbnailUrl": row[4],
+        }
+        enqueue_manual_blog_post(conn, candidate)
+        return 0
+
+    candidate = get_video_metadata(video_id)
+    if candidate is None:
+        print(f"[manual] video not found or not accessible: {video_id}", file=sys.stderr)
+        return 1
+
+    print(f"[manual] {candidate['title'][:80]} (channel: {candidate['channelTitle']})")
+    if not _ensure_video_in_db(conn, candidate):
+        print(
+            f"[manual] transcript ingestion failed for {video_id} "
+            "(members-only or no captions); no blog task enqueued",
+            file=sys.stderr,
+        )
+        return 1
+
+    enqueue_manual_blog_post(conn, candidate)
+    return 0
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(description="BriefVid transcript ingestion")
+    parser.add_argument(
+        "--video-id",
+        default=os.environ.get("VIDEO_ID", ""),
+        help="Ingest only this YouTube video ID and enqueue a blog_post task. "
+             "Empty (default) runs the scheduled channel scan.",
+    )
+    args = parser.parse_args(argv)
+
     conn = _ReconnectingConn()
+
+    if args.video_id:
+        try:
+            return run_manual_video(conn, args.video_id.strip())
+        finally:
+            conn.close()
+
     budget = _MAX_VIDEOS_PER_RUN  # remaining slots; None when unlimited
 
     try:
@@ -111,6 +248,7 @@ def main():
 
         retry_limit = max(budget, _MIN_RETRY_PER_RUN) if budget is not None else None
         retry_null_transcripts(conn, limit=retry_limit)
+        return 0
 
     finally:
         conn.close()
@@ -298,4 +436,4 @@ def retry_null_transcripts(conn, limit=None) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
