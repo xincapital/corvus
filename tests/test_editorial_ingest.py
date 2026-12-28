@@ -5,10 +5,12 @@ from uuid import uuid4
 
 import psycopg2
 import pytest
+from googleapiclient.errors import HttpError
+from httplib2 import Response
 
 os.environ.setdefault("DATABASE_URL", "unused")
 
-from editorial_ingest import JRE_CHANNEL_ID, run_editorial, search_releases
+from editorial_ingest import JRE_CHANNEL_ID, fetch_video_details, run_editorial, search_releases
 
 
 def video(video_id, channel_id, at, title="Technical discussion"):
@@ -34,6 +36,7 @@ def test_saturated_release_search_splits_window_and_deduplicates_boundary():
     def page(**query):
         response = MagicMock()
         window = (query["publishedAfter"], query["publishedBefore"])
+        assert query["part"] == "snippet"
         if window == (start.isoformat(), end.isoformat()):
             index = int(query["pageToken"] or 0)
             response.execute.return_value = {
@@ -50,6 +53,17 @@ def test_saturated_release_search_splits_window_and_deduplicates_boundary():
     youtube.search.return_value.list.side_effect = page
     assert search_releases(youtube, "UCapproved", start, end) == {"early", "edge", "late"}
     assert youtube.search.return_value.list.call_count == 12
+
+
+def test_video_api_error_reports_operation_status_and_reason_without_url_or_message():
+    youtube = MagicMock()
+    youtube.videos.return_value.list.return_value.execute.side_effect = HttpError(
+        Response({"status": "403"}),
+        b'{"error":{"message":"secret message","errors":[{"reason":"quotaExceeded"}]}}',
+        uri="https://example.test/?key=secret-key",
+    )
+    with pytest.raises(RuntimeError, match=r"^videos\.list HTTP 403 \(quotaExceeded\)$"):
+        list(fetch_video_details(youtube, ["episode"]))
 
 
 @pytest.fixture
