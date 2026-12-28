@@ -17,6 +17,7 @@ from fetch_opinions import _youtube_client
 JRE_CHANNEL_ID = "UCzQUP1qoWDoEbmsQxvdjxgQ"
 LOOKBACK = timedelta(days=60)
 OVERLAP = timedelta(days=2)
+MAX_EPISODE_SECONDS = 3 * 60 * 60
 CAPTION_LIMIT = 12
 QUEUE_LIMIT = 50
 OBVIOUS_EXCERPT = re.compile(
@@ -86,7 +87,7 @@ def stage_episode(cur, item, channel_id, cutoff, now, first_scan):
     date = published_at(snippet["publishedAt"])
     duration = parse_duration(item["contentDetails"].get("duration"))
     title = snippet["title"]
-    if date > now or (cutoff is not None and date < cutoff) or not duration:
+    if date > now or (cutoff is not None and date < cutoff) or not 0 < duration <= MAX_EPISODE_SECONDS:
         return
     # Short technical episodes remain eligible; the Agent checks ambiguous clips.
     if OBVIOUS_EXCERPT.search(title) or re.search(r"#shorts\b", snippet.get("description", ""), re.I):

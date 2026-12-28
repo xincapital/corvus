@@ -81,10 +81,15 @@ def test_backfill_resumes_after_interruption_and_scans_new_episodes(database):
     now = datetime(2026, 12, 28, 8, tzinfo=timezone.utc)
     channel_id, disabled = "UC" + prefix, "UCdisabled" + prefix
     edge = video(prefix + "-edge", channel_id, now - timedelta(days=60))
+    edge["contentDetails"]["duration"] = "PT3H"
+    too_long = video(prefix + "-long", channel_id, now)
+    too_long["contentDetails"]["duration"] = "PT3H1S"
     cached = video(prefix + "-cached", channel_id, now - timedelta(days=1))
     old = video(prefix + "-old", channel_id, now - timedelta(days=60, seconds=1))
     trailer = video(prefix + "-trailer", channel_id, now, "Official trailer: new season")
     exception = video(prefix + "-jre", JRE_CHANNEL_ID, now - timedelta(days=90))
+    long_exception = video(prefix + "-jre-long", JRE_CHANNEL_ID, now)
+    long_exception["contentDetails"]["duration"] = "PT3H1S"
     new = video(prefix + "-new", channel_id, now + timedelta(hours=5))
 
     with conn.cursor() as cur:
@@ -93,7 +98,8 @@ def test_backfill_resumes_after_interruption_and_scans_new_episodes(database):
             "(%s, %s, 'technology', true), (%s, %s, 'technology', false)",
             (channel_id, prefix, disabled, prefix + "-disabled"),
         )
-        cur.execute("INSERT INTO editorial_episode_exceptions (video_id) VALUES (%s)", (exception["id"],))
+        cur.execute("INSERT INTO editorial_episode_exceptions (video_id) VALUES (%s), (%s)",
+                    (exception["id"], long_exception["id"]))
         cur.execute("INSERT INTO channels (channel_id, name) VALUES (%s, 'Existing')", (channel_id,))
         cur.execute(
             "INSERT INTO videos (video_id, channel_id, title, published_at, duration_seconds, transcript_compressed) "
@@ -112,11 +118,11 @@ def test_backfill_resumes_after_interruption_and_scans_new_episodes(database):
 
     def uploads(channel, cutoff):
         scans.append((channel, cutoff))
-        return [edge, old, cached, trailer, new]
+        return [edge, old, cached, trailer, new, too_long]
 
     def exceptions(ids):
-        assert ids == [exception["id"]]
-        return [exception, video(prefix + "-unapproved", JRE_CHANNEL_ID, now)]
+        assert set(ids) == {exception["id"], long_exception["id"]}
+        return [exception, video(prefix + "-unapproved", JRE_CHANNEL_ID, now), long_exception]
 
     def captions(video_id):
         downloads.append(video_id)
@@ -129,6 +135,8 @@ def test_backfill_resumes_after_interruption_and_scans_new_episodes(database):
     conn.rollback()
     run_editorial(conn, uploads, exceptions, captions, now + timedelta(days=1))
     run_editorial(conn, uploads, exceptions, captions, now + timedelta(days=2))
+    assert too_long["id"] not in downloads
+    assert long_exception["id"] not in downloads
 
     with conn.cursor() as cur:
         cur.execute(
