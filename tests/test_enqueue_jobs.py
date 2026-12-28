@@ -128,3 +128,37 @@ def test_run_weekly_digest_enqueues_task():
     assert task["source_key"] == "u1:2026-12-21"
     assert task["target_language"] == "zh-TW"
     assert task["payload"]["video_count"] == 1
+
+
+def test_slugify_nonlatin_title_falls_back_to_video_id():
+    assert (
+        enqueue_jobs.slugify(
+            "산악회 복귀 기념, 한동숙 로아 연대기 몰아보기 1화", "Q2j164el6OM"
+        )
+        == "Q2j164el6OM"
+    )
+    assert (
+        enqueue_jobs.slugify(
+            "와...리뷰 말 안된다;; 리뷰 3000개중 2999개가 극찬인 ≪죽을 때까지 술 마시는 게임≫",
+            "uZtSHz0aiTA",
+        )
+        == "uZtSHz0aiTA"
+    )
+
+
+def test_slugify_english_title_unchanged():
+    assert (
+        enqueue_jobs.slugify("How AI Changes Everything", "Q2j164el6OM")
+        == "how-ai-changes-everything"
+    )
+
+
+def test_slugify_pure_numeric_title_falls_back_to_video_id():
+    assert enqueue_jobs.slugify("2026", "abcDEF12345") == "abcDEF12345"
+
+
+def test_slugify_mixed_title_keeps_latin_part():
+    assert (
+        enqueue_jobs.slugify("서울 OpenAI 발표 2026", "Q2j164el6OM")
+        == "openai-2026"
+    )
