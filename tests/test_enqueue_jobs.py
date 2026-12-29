@@ -118,7 +118,7 @@ def test_run_blog_trending_processes_at_most_three_videos():
     ):
         assert enqueue_jobs.run_blog_trending(conn) == 3
 
-    assert [call.args[1]["id"] for call in ensure_video.call_args_list] == ["US-20", "US-25", "JP-20"]
+    assert [call.args[1]["id"] for call in ensure_video.call_args_list] == ["US-25", "JP-25", "TW-25"]
 
 
 def test_run_blog_weekly_enqueues_task():

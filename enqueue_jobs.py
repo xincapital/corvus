@@ -24,8 +24,8 @@ import config
 MIN_DURATION_SECONDS = 1200  # 20 minutes
 REGIONS_TO_SAMPLE = 3
 MAX_TRENDING_VIDEOS_PER_RUN = 3
-# Only fetch Gaming (20) and News&Politics (25) — others are dominated by Shorts
-CONTENT_CATEGORIES = ["20", "25"]
+# Only fetch News&Politics (25) — Gaming (20) removed; others are dominated by Shorts
+CONTENT_CATEGORIES = ["25"]
 REGION_MAP: dict[str, str] = {
     "en": "US", "zh": "HK", "zh-TW": "TW", "es": "MX",
     "fr": "FR", "de": "DE", "ja": "JP", "ko": "KR",
