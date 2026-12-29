@@ -3,6 +3,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 import psycopg2
 import config
@@ -80,7 +81,14 @@ class _ReconnectingConn:
             self._conn.close()
         except Exception:
             pass
-        self._conn = self._connect_fn()
+        for delay in (1, 2, None):
+            try:
+                self._conn = self._connect_fn()
+                return
+            except psycopg2.OperationalError:
+                if delay is None:
+                    raise
+                time.sleep(delay)
 
     def cursor(self):
         return _ReconnectingCursor(self)

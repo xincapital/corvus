@@ -331,7 +331,8 @@ class TestRetryNullTranscripts:
 
 class TestReconnectingConnection:
 
-    def test_reconnects_on_operational_error_during_execute(self):
+    @pytest.mark.parametrize("failed_reconnects", [0, 2, 3])
+    def test_reconnects_on_operational_error_during_execute(self, failed_reconnects):
         import psycopg2
         from main import _ReconnectingConn
 
@@ -347,8 +348,21 @@ class TestReconnectingConnection:
         fresh_conn.cursor.return_value.__enter__ = MagicMock(return_value=fresh_cursor)
         fresh_conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
 
-        wrapper = _ReconnectingConn(connect_fn=MagicMock(side_effect=[stale_conn, fresh_conn]))
-        with wrapper.cursor() as cur:
+        connect = MagicMock(side_effect=[
+            stale_conn,
+            *[psycopg2.OperationalError("database unavailable") for _ in range(failed_reconnects)],
+            fresh_conn,
+        ])
+        wrapper = _ReconnectingConn(connect_fn=connect)
+        if failed_reconnects == 3:
+            with patch("time.sleep"), pytest.raises(psycopg2.OperationalError, match="database unavailable"):
+                with wrapper.cursor() as cur:
+                    cur.execute("SELECT 1 FROM videos WHERE video_id = %s", ("v1",))
+            assert connect.call_count == 4  # Initial connection plus three reconnect attempts.
+            fresh_cursor.execute.assert_not_called()
+            return
+
+        with patch("time.sleep"), wrapper.cursor() as cur:
             cur.execute("SELECT 1 FROM videos WHERE video_id = %s", ("v1",))
             row = cur.fetchone()
 
