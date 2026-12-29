@@ -66,6 +66,9 @@ def test_run_blog_catalog_enqueues_sorted_top_candidates():
     assert task["translate_title"] is True
     assert task["payload"]["video_id"] == "v2"
     assert task["payload"]["source_kind"] == "catalog"
+    sql, params = conn.cursor.return_value.__enter__.return_value.execute.call_args[0]
+    assert "a.category IS DISTINCT FROM 'politics' OR v.duration_seconds >= %s" in sql
+    assert params[1] == enqueue_jobs.MIN_DURATION_SECONDS
     assert task["payload"]["locales"] == BLOG_LOCALES
 
 

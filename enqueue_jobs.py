@@ -510,6 +510,7 @@ def run_blog_catalog(conn, limit: int | None = None) -> int:
             WHERE (
                 (a.channel_id IS NULL AND c.is_blog_source AND NOT v.editorial_only)
                 OR (%s AND a.enabled AND e.video_id IS NOT NULL
+                    AND (a.category IS DISTINCT FROM 'politics' OR v.duration_seconds >= %s)
                     AND NULLIF(BTRIM(v.transcript_compressed), '') IS NOT NULL
                     AND e.last_queued_input IS DISTINCT FROM
                         encode(sha256(convert_to(v.transcript_compressed, 'UTF8')), 'hex') || ':'
@@ -527,7 +528,7 @@ def run_blog_catalog(conn, limit: int | None = None) -> int:
                   WHERE bp.youtube_video_id = v.video_id
                     AND bp.is_published = TRUE
               )
-        """, (editorial_enabled,))
+        """, (editorial_enabled, MIN_DURATION_SECONDS))
         candidates = [dict(r) for r in cur.fetchall()]
 
     candidates = select_catalog_candidates(candidates, limit)
