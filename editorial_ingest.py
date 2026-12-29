@@ -263,7 +263,7 @@ def queue_task(cur, kind, source_key, locale, payload, output_locales, slug=None
     return bool(cur.rowcount)
 
 
-def queue_episodes(conn):
+def queue_episodes(conn, video_ids=None):
     with conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -281,6 +281,7 @@ def queue_episodes(conn):
                                      ORDER BY b.locale) AS locales
                     ) article
                 """ + APPROVED + """
+                  AND (%s::text[] IS NULL OR v.video_id = ANY(%s::text[]))
                   AND NULLIF(BTRIM(v.transcript_compressed), '') IS NOT NULL
                   AND e.last_queued_input IS DISTINCT FROM
                       source.revision || ':' || array_to_string(article.locales, ',')
@@ -292,7 +293,7 @@ def queue_episodes(conn):
                 ORDER BY (e.reason = 'new_episode') DESC, v.published_at DESC, v.video_id
                 LIMIT %s FOR UPDATE OF v, e
                 """,
-                (QUEUE_LIMIT,),
+                (video_ids, video_ids, QUEUE_LIMIT if video_ids is None else len(video_ids)),
             )
             count = 0
             for row in cur.fetchall():
@@ -332,7 +333,8 @@ def queue_episodes(conn):
                         else:
                             payload.update(
                                 source_kind="editorial", title=title, channel_name=channel_name,
-                                channel_thumbnail_url=thumbnail, tags=[category or "technology"],
+                                channel_thumbnail_url=thumbnail,
+                                tags=["Politics" if category == "politics" else category or "technology"],
                                 locales=BLOG_LOCALES, editorial_only=only,
                             )
                             count += queue_task(cur, "blog_post", source_key, "*", payload, BLOG_LOCALES, slug)
