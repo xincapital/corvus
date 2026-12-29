@@ -19,6 +19,7 @@ JRE_CHANNEL_ID = "UCzQUP1qoWDoEbmsQxvdjxgQ"
 LOOKBACK = timedelta(days=60)
 OVERLAP = timedelta(days=2)
 MAX_EPISODE_SECONDS = 3 * 60 * 60
+MIN_POLITICS_EPISODE_SECONDS = 20 * 60
 CAPTION_LIMIT = 12
 QUEUE_LIMIT = 50
 OBVIOUS_EXCERPT = re.compile(
@@ -35,7 +36,10 @@ EPISODE_TABLES = """
     LEFT JOIN editorial_episode_exceptions x ON x.video_id = e.video_id
 """
 # Shared predicate for source retrieval and queueing; revoking approval stops both.
-APPROVED = f"WHERE (a.enabled OR (v.channel_id = '{JRE_CHANNEL_ID}' AND x.video_id IS NOT NULL))"
+APPROVED = (
+    f"WHERE (a.enabled OR (v.channel_id = '{JRE_CHANNEL_ID}' AND x.video_id IS NOT NULL))"
+    f" AND (a.category IS DISTINCT FROM 'politics' OR v.duration_seconds >= {MIN_POLITICS_EPISODE_SECONDS})"
+)
 
 
 def published_at(value):
@@ -103,7 +107,7 @@ def fetch_uploads(youtube, channel_id, cutoff, now):
     return fetch_video_details(youtube, sorted(ids))
 
 
-def stage_episode(cur, item, channel_id, cutoff, now, first_scan):
+def stage_episode(cur, item, channel_id, cutoff, now, first_scan, category=None):
     snippet = item["snippet"]
     if (snippet["channelId"] != channel_id
             or item["status"]["privacyStatus"] != "public"
@@ -113,9 +117,12 @@ def stage_episode(cur, item, channel_id, cutoff, now, first_scan):
     date = published_at(snippet["publishedAt"])
     duration = parse_duration(item["contentDetails"].get("duration"))
     title = snippet["title"]
-    if date > now or (cutoff is not None and date < cutoff) or not 0 < duration <= MAX_EPISODE_SECONDS:
+    if (date > now
+            or (cutoff is not None and date < cutoff)
+            or not 0 < duration <= MAX_EPISODE_SECONDS
+            or (category == "politics" and duration < MIN_POLITICS_EPISODE_SECONDS)):
         return
-    # Short technical episodes remain eligible; the Agent checks ambiguous clips.
+    # Short technical episodes remain eligible; politics skips <20m; Agent checks ambiguous clips.
     if OBVIOUS_EXCERPT.search(title) or re.search(r"#shorts\b", snippet.get("description", ""), re.I):
         return
     video_id = item["id"]
@@ -153,7 +160,7 @@ def discover_episodes(conn, fetch_channel, fetch_exceptions, now):
                 (now,),
             )
             cur.execute(
-                "SELECT channel_id, first_scan_at, scanned_through FROM editorial_channels WHERE enabled "
+                "SELECT channel_id, category, first_scan_at, scanned_through FROM editorial_channels WHERE enabled "
                 "ORDER BY scanned_through NULLS FIRST, channel_id"
             )
             channels = cur.fetchall()
@@ -161,7 +168,7 @@ def discover_episodes(conn, fetch_channel, fetch_exceptions, now):
             exceptions = [row[0] for row in cur.fetchall()]
 
     failed = []
-    for channel_id, first_scan, scanned_through in channels:
+    for channel_id, category, first_scan, scanned_through in channels:
         cutoff = first_scan - LOOKBACK
         if scanned_through:
             cutoff = max(cutoff, scanned_through - OVERLAP)
@@ -181,7 +188,7 @@ def discover_episodes(conn, fetch_channel, fetch_exceptions, now):
                 if cur.fetchone() is None:
                     continue
                 for item in items:
-                    stage_episode(cur, item, channel_id, cutoff, now, first_scan)
+                    stage_episode(cur, item, channel_id, cutoff, now, first_scan, category=category)
                 cur.execute(
                     "UPDATE editorial_channels SET scanned_through = GREATEST(scanned_through, %s) "
                     "WHERE channel_id = %s", (now, channel_id),
@@ -263,7 +270,7 @@ def queue_task(cur, kind, source_key, locale, payload, output_locales, slug=None
     return bool(cur.rowcount)
 
 
-def queue_episodes(conn):
+def queue_episodes(conn, video_ids=None):
     with conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -281,6 +288,7 @@ def queue_episodes(conn):
                                      ORDER BY b.locale) AS locales
                     ) article
                 """ + APPROVED + """
+                  AND (%s::text[] IS NULL OR v.video_id = ANY(%s::text[]))
                   AND NULLIF(BTRIM(v.transcript_compressed), '') IS NOT NULL
                   AND e.last_queued_input IS DISTINCT FROM
                       source.revision || ':' || array_to_string(article.locales, ',')
@@ -292,7 +300,7 @@ def queue_episodes(conn):
                 ORDER BY (e.reason = 'new_episode') DESC, v.published_at DESC, v.video_id
                 LIMIT %s FOR UPDATE OF v, e
                 """,
-                (QUEUE_LIMIT,),
+                (video_ids, video_ids, QUEUE_LIMIT if video_ids is None else len(video_ids)),
             )
             count = 0
             for row in cur.fetchall():
@@ -332,7 +340,8 @@ def queue_episodes(conn):
                         else:
                             payload.update(
                                 source_kind="editorial", title=title, channel_name=channel_name,
-                                channel_thumbnail_url=thumbnail, tags=[category or "technology"],
+                                channel_thumbnail_url=thumbnail,
+                                tags=["Politics" if category == "politics" else category or "technology"],
                                 locales=BLOG_LOCALES, editorial_only=only,
                             )
                             count += queue_task(cur, "blog_post", source_key, "*", payload, BLOG_LOCALES, slug)

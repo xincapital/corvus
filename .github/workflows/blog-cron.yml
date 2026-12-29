@@ -92,6 +92,7 @@ jobs:
 
       - name: Enqueue blog tasks into ai_tasks
         env:
+          EDITORIAL_INGEST_ENABLED: ${{ vars.EDITORIAL_INGEST_ENABLED || 'false' }}
           YOUTUBE_DATA_API_KEYS: ${{ secrets.YOUTUBE_DATA_API_KEYS }}
           SUPADATA_KEYS: ${{ secrets.SUPADATA_KEYS }}
         run: |

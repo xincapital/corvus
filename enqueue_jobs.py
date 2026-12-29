@@ -475,6 +475,7 @@ def select_catalog_candidates(
 def run_blog_catalog(conn, limit: int | None = None) -> int:
     if limit is None:
         limit = MAX_CATALOG_VIDEOS_PER_RUN
+    editorial_enabled = os.environ.get("EDITORIAL_INGEST_ENABLED", "true") == "true"
     with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
         cur.execute("""
             SELECT v.video_id,
@@ -482,12 +483,22 @@ def run_blog_catalog(conn, limit: int | None = None) -> int:
                    v.channel_id,
                    c.name AS channel_name,
                    c.thumbnail_url AS channel_thumbnail_url,
-                   c.category AS channel_category,
+                   CASE a.category
+                     WHEN 'long-podcast' THEN 'Podcast'
+                     WHEN 'technology' THEN 'Technology'
+                     WHEN 'finance' THEN 'Finance'
+                     WHEN 'education' THEN 'Education'
+                     WHEN 'politics' THEN 'Politics'
+                     ELSE c.category
+                   END AS channel_category,
+                   a.enabled IS TRUE AS editorial,
                    v.view_count,
                    v.published_at,
                    last_catalog.published_at AS last_catalog_published_at
             FROM videos v
             INNER JOIN channels c ON c.channel_id = v.channel_id
+            LEFT JOIN editorial_channels a ON a.channel_id = v.channel_id AND a.enabled
+            LEFT JOIN editorial_episodes e ON e.video_id = v.video_id
             LEFT JOIN LATERAL (
                 SELECT MAX(bp.published_at) AS published_at
                 FROM blog_posts bp
@@ -496,7 +507,20 @@ def run_blog_catalog(conn, limit: int | None = None) -> int:
                   AND bp.is_published = TRUE
                   AND bp.tags @> ARRAY['catalog']::text[]
             ) last_catalog ON TRUE
-            WHERE c.is_blog_source = TRUE
+            WHERE (
+                (a.channel_id IS NULL AND c.is_blog_source AND NOT v.editorial_only)
+                OR (%s AND a.enabled AND e.video_id IS NOT NULL
+                    AND (a.category IS DISTINCT FROM 'politics' OR v.duration_seconds >= %s)
+                    AND NULLIF(BTRIM(v.transcript_compressed), '') IS NOT NULL
+                    AND e.last_queued_input IS DISTINCT FROM
+                        encode(sha256(convert_to(v.transcript_compressed, 'UTF8')), 'hex') || ':'
+                    AND NOT EXISTS (
+                        SELECT 1 FROM ai_tasks t
+                        WHERE t.task_type = 'blog_post' AND t.payload->>'video_id' = v.video_id
+                          AND (t.payload->>'source_kind' IS DISTINCT FROM 'editorial'
+                               OR t.status IN ('pending', 'processing'))
+                    ))
+              )
               AND v.published_at >= NOW() - INTERVAL '7 days'
               AND v.transcript_compressed IS NOT NULL
               AND NOT EXISTS (
@@ -504,7 +528,7 @@ def run_blog_catalog(conn, limit: int | None = None) -> int:
                   WHERE bp.youtube_video_id = v.video_id
                     AND bp.is_published = TRUE
               )
-        """)
+        """, (editorial_enabled, MIN_DURATION_SECONDS))
         candidates = [dict(r) for r in cur.fetchall()]
 
     candidates = select_catalog_candidates(candidates, limit)
@@ -515,7 +539,14 @@ def run_blog_catalog(conn, limit: int | None = None) -> int:
     print(f"[blog-catalog] selected {len(candidates)} videos by category: {by_category}")
 
     total = 0
+    editorial_ids = [cand["video_id"] for cand in candidates if cand.get("editorial")]
+    if editorial_ids:
+        from editorial_ingest import queue_episodes
+
+        total += queue_episodes(conn, editorial_ids)
     for cand in candidates:
+        if cand.get("editorial"):
+            continue
         video_id = cand["video_id"]
         slug = slugify(cand["title"], video_id)
         if _slug_conflict_exists(conn, slug, "en"):

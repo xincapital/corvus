@@ -204,3 +204,56 @@ def test_backfill_resumes_after_interruption_and_scans_new_episodes(database):
             (cached["id"],),
         )
         assert cur.fetchall() == [("correction",)]
+
+
+def test_politics_episodes_under_20_minutes_are_skipped_while_20m_kept(database):
+    conn, prefix = database
+    now = datetime(2026, 12, 28, 8, tzinfo=timezone.utc)
+    channel_id = "UC" + prefix
+    short_clip = video(prefix + "-short", channel_id, now)
+    short_clip["contentDetails"]["duration"] = "PT19M59S"
+    exact_20m = video(prefix + "-20m", channel_id, now)
+    exact_20m["contentDetails"]["duration"] = "PT20M"
+    over_3h = video(prefix + "-over3h", channel_id, now)
+    over_3h["contentDetails"]["duration"] = "PT3H1S"
+    prestaged_short_id = prefix + "-prestaged-short"
+
+    with conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO editorial_channels (channel_id, slug, category, enabled) VALUES (%s, %s, 'politics', true)",
+            (channel_id, prefix),
+        )
+        cur.execute("INSERT INTO channels (channel_id, name) VALUES (%s, 'Politics test')", (channel_id,))
+        cur.execute(
+            "INSERT INTO videos (video_id, channel_id, title, published_at, duration_seconds, editorial_only) "
+            "VALUES (%s, %s, 'Pre-staged short clip', %s, 1199, true)",
+            (prestaged_short_id, channel_id, now.replace(tzinfo=None)),
+        )
+        cur.execute(
+            "INSERT INTO editorial_episodes (video_id, reason) VALUES (%s, 'new_episode')",
+            (prestaged_short_id,),
+        )
+    conn.commit()
+
+    downloads = []
+
+    def uploads(_channel, _cutoff):
+        return [short_clip, exact_20m, over_3h]
+
+    def captions(video_id):
+        downloads.append(video_id)
+        return "Transcript for " + video_id
+
+    assert run_editorial(conn, uploads, lambda _ids: [], captions, now) == 1
+    assert downloads == [exact_20m["id"]]
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT video_id FROM videos WHERE video_id LIKE %s ORDER BY video_id",
+            (prefix + "%",),
+        )
+        assert [row[0] for row in cur.fetchall()] == sorted([exact_20m["id"], prestaged_short_id])
+        cur.execute(
+            "SELECT payload->>'video_id' FROM ai_tasks WHERE payload->>'video_id' LIKE %s",
+            (prefix + "%",),
+        )
+        assert cur.fetchall() == [(exact_20m["id"],)]
