@@ -99,6 +99,25 @@ def test_run_blog_trending_enqueues_blog_post_task():
     assert task["payload"]["tags"] == ["News", "Trending"]
 
 
+def test_run_blog_trending_processes_at_most_three_videos():
+    def fetch_trending(region, category):
+        return [{"id": f"{region}-{category}", "title": f"{region}-{category}",
+                 "duration": "PT40M", "viewCount": "50000"}]
+
+    conn, _ = _mock_conn()
+    with (
+        patch("enqueue_jobs.random.sample", return_value=["US", "JP", "TW"]),
+        patch("enqueue_jobs._get_published_video_ids", return_value=set()),
+        patch("enqueue_jobs._fetch_trending_videos", side_effect=fetch_trending),
+        patch("enqueue_jobs._ensure_video_in_db", return_value=True) as ensure_video,
+        patch("enqueue_jobs._slug_conflict_exists", return_value=False),
+        patch("enqueue_jobs.enqueue_ai_tasks", return_value=1),
+    ):
+        assert enqueue_jobs.run_blog_trending(conn) == 3
+
+    assert [call.args[1]["id"] for call in ensure_video.call_args_list] == ["US-20", "US-25", "JP-20"]
+
+
 def test_run_blog_weekly_enqueues_task():
     ws = datetime(2026, 12, 21, tzinfo=timezone.utc)
     channels = [{"channel_id": "c1", "name": "Macro", "category": "Finance"}]

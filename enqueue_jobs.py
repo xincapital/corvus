@@ -23,6 +23,7 @@ import config
 
 MIN_DURATION_SECONDS = 1200  # 20 minutes
 REGIONS_TO_SAMPLE = 3
+MAX_TRENDING_VIDEOS_PER_RUN = 3
 # Only fetch Gaming (20) and News&Politics (25) — others are dominated by Shorts
 CONTENT_CATEGORIES = ["20", "25"]
 REGION_MAP: dict[str, str] = {
@@ -294,7 +295,7 @@ def run_blog_trending(conn) -> int:
             seen_ids.add(best["id"])
 
     total = 0
-    for cand in selected:
+    for cand in selected[:MAX_TRENDING_VIDEOS_PER_RUN]:
         video_id = cand["id"]
         if not _ensure_video_in_db(conn, cand):
             continue
