@@ -206,6 +206,70 @@ def test_backfill_resumes_after_interruption_and_scans_new_episodes(database):
         assert cur.fetchall() == [("correction",)]
 
 
+def test_queue_episodes_skips_highlights_already_published_for_same_revision(database):
+    conn, prefix = database
+    now = datetime(2026, 12, 30, 8, tzinfo=timezone.utc)
+    channel_id = "UC" + prefix
+    video_id = prefix + "-pub"
+    with conn, conn.cursor() as cur:
+        cur.execute(
+            "INSERT INTO editorial_channels (channel_id, slug, category, enabled) VALUES (%s, %s, 'politics', true)",
+            (channel_id, prefix),
+        )
+        cur.execute("INSERT INTO channels (channel_id, name) VALUES (%s, 'Politics test')", (channel_id,))
+        cur.execute(
+            "INSERT INTO videos (video_id, channel_id, title, published_at, duration_seconds, transcript_compressed, editorial_only) "
+            "VALUES (%s, %s, 'Published episode', %s, 1500, 'Revision one', true)",
+            (video_id, channel_id, now.replace(tzinfo=None)),
+        )
+        cur.execute(
+            "INSERT INTO editorial_episodes (video_id, reason, last_queued_input) "
+            "VALUES (%s, 'new_episode', encode(sha256(convert_to('Revision one', 'UTF8')), 'hex') || ':')",
+            (video_id,),
+        )
+        cur.execute(
+            "INSERT INTO ai_tasks (task_type, source_key, target_language, status, payload) "
+            "VALUES ('blog_post', %s, '*', 'done', jsonb_build_object('video_id', %s, 'source_kind', 'editorial', "
+            "'input_version', encode(sha256(convert_to('Revision one', 'UTF8')), 'hex'))) RETURNING id",
+            (video_id + ":rev1", video_id),
+        )
+        published_task_id = cur.fetchone()[0]
+        cur.execute(
+            "INSERT INTO blog_posts (slug, locale, title, content, youtube_video_id, channel_id, is_published) "
+            "VALUES (%s, 'en', 'Published', 'Body', %s, %s, true), (%s, 'ja', 'Published', 'Body', %s, %s, true)",
+            (prefix + "-en", video_id, channel_id, prefix + "-ja", video_id, channel_id),
+        )
+        # 'en' already has a published guide for Revision one; 'ja' does not.
+        cur.execute(
+            "INSERT INTO editorial_content (kind, subject_id, locale, requested_task_id, published_task_id, content, published_at) "
+            "VALUES ('episode_highlights', %s, 'en', %s, %s, '{}'::jsonb, now())",
+            (video_id, published_task_id, published_task_id),
+        )
+
+    from editorial_ingest import queue_episodes
+
+    assert queue_episodes(conn, [video_id]) == 1
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT target_language, payload->>'reason' FROM ai_tasks "
+            "WHERE task_type = 'episode_highlights' AND payload->>'video_id' = %s",
+            (video_id,),
+        )
+        assert cur.fetchall() == [("ja", "backfill")]
+
+    # Revising the transcript MUST enqueue fresh correction highlights for both locales.
+    with conn, conn.cursor() as cur:
+        cur.execute("UPDATE videos SET transcript_compressed = 'Revision two' WHERE video_id = %s", (video_id,))
+    assert queue_episodes(conn, [video_id]) == 2
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT target_language, payload->>'reason' FROM ai_tasks "
+            "WHERE task_type = 'episode_highlights' AND payload->>'video_id' = %s ORDER BY 1, 2",
+            (video_id,),
+        )
+        assert cur.fetchall() == [("en", "correction"), ("ja", "backfill"), ("ja", "correction")]
+
+
 def test_politics_episodes_under_20_minutes_are_skipped_while_20m_kept(database):
     conn, prefix = database
     now = datetime(2026, 12, 28, 8, tzinfo=timezone.utc)
