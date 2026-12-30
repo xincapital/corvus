@@ -319,6 +319,21 @@ def queue_episodes(conn, video_ids=None):
                 source_key = f"{video_id}:{revision}"
                 for locale in locales:
                     if locale in BLOG_LOCALES:
+                        cur.execute(
+                            """
+                            SELECT 1 FROM editorial_content ec
+                            JOIN ai_tasks t ON t.id = ec.published_task_id
+                            WHERE ec.kind = 'episode_highlights'
+                              AND ec.subject_id = %s
+                              AND ec.locale = %s
+                              AND ec.published_at IS NOT NULL
+                              AND t.payload->>'input_version' = %s
+                            LIMIT 1
+                            """,
+                            (video_id, locale, revision),
+                        )
+                        if cur.fetchone():
+                            continue
                         count += queue_task(cur, "episode_highlights", source_key, locale, payload, [locale])
                 if not locales:
                     cur.execute(
